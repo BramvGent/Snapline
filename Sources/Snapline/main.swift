@@ -65,6 +65,8 @@ final class GlobalShortcuts {
  deinit { clear(); if let handler { RemoveEventHandler(handler) } }
 }
 @MainActor final class Studio: ObservableObject {
+ // One studio for the window and the menu bar item, so both act on the same captures.
+ static let shared = Studio()
  @Published var shots: [Shot] = []
  @Published var selected: UUID?
  @Published var marks: [Mark] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].marks = marks } } }
@@ -453,7 +455,7 @@ struct StageBackdrop: View {
 }
 
 struct ContentView: View {
- @StateObject var s=Studio()
+ @StateObject var s=Studio.shared
  @State var dragStart: CGPoint?
  @State var drawing: [CGPoint] = []
  @State var draft: Mark?
@@ -964,10 +966,13 @@ extension ContentView {
  }
  func screenshotIfNeeded(){let args=CommandLine.arguments;guard let idx=args.firstIndex(of:"--screenshot"),args.count>idx+1 else{return};DispatchQueue.main.asyncAfter(deadline:.now()+2.5){guard let first=NSApp.windows.first,let view=(first.attachedSheet ?? first).contentView,let rep=view.bitmapImageRepForCachingDisplay(in:view.bounds) else{NSApp.terminate(nil);return};view.cacheDisplay(in:view.bounds,to:rep);if let data=rep.representation(using:.png,properties:[:]){try? data.write(to:URL(fileURLWithPath:args[idx+1]))};if first.attachedSheet != nil { exit(0) };NSApp.terminate(nil)}}
 }
-final class Delegate: NSObject, NSApplicationDelegate {
+@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
  private var workspace: NSWindow?
+ private var statusItem: NSStatusItem?
+ private var headless: Bool { CommandLine.arguments.contains("--screenshot") || CommandLine.arguments.contains("--self-test") }
  func applicationWillFinishLaunching(_ notification: Notification) {
-  NSApp.setActivationPolicy(CommandLine.arguments.contains("--screenshot") ? .accessory : .regular)
+  // Snapline lives in the menu bar: no Dock icon and no entry in the app switcher.
+  NSApp.setActivationPolicy(.accessory)
  }
  func applicationDidFinishLaunching(_ notification: Notification) {
   // Own the workspace explicitly so startup never depends on SwiftUI's
@@ -983,8 +988,50 @@ final class Delegate: NSObject, NSApplicationDelegate {
   workspace = window
   window.contentView = NSHostingView(rootView: ContentView())
   window.center()
-  if CommandLine.arguments.contains("--screenshot") { window.orderFront(nil) } else { showWorkspace() }
+  installMainMenu()
+  if headless { window.orderFront(nil) } else { installStatusItem(); showWorkspace() }
  }
+ // Without a Dock icon there is no visible menu bar, but its key equivalents still work while a Snapline window is focused.
+ private func installMainMenu() {
+  let main = NSMenu()
+  let app = NSMenuItem(); app.submenu = NSMenu()
+  app.submenu?.addItem(withTitle:"Quit Snapline",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+  let file = NSMenuItem(); file.submenu = NSMenu(title:"File")
+  file.submenu?.addItem(withTitle:"Close Window",action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
+  main.addItem(app); main.addItem(file)
+  NSApp.mainMenu = main
+ }
+ private func installStatusItem() {
+  let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+  let icon = NSImage(systemSymbolName:"viewfinder",accessibilityDescription:"Snapline")
+  icon?.isTemplate = true
+  item.button?.image = icon
+  item.button?.toolTip = "Snapline"
+  let menu = NSMenu(); menu.delegate = self
+  item.menu = menu
+  statusItem = item
+ }
+ // Rebuilt each time it opens, so the capture shortcuts shown are always the current ones.
+ func menuNeedsUpdate(_ menu: NSMenu) {
+  menu.removeAllItems()
+  let studio = Studio.shared
+  for (mode, title) in [("Area","Capture Area"),("Window","Capture Window"),("Fullscreen","Capture Screen")] {
+   let item = NSMenuItem(title:title,action:#selector(captureFromMenu(_:)),keyEquivalent:"")
+   item.target = self; item.representedObject = mode
+   if let shortcut = studio.shortcuts[mode] { item.keyEquivalent = shortcut.key; item.keyEquivalentModifierMask = shortcut.flags }
+   menu.addItem(item)
+  }
+  menu.addItem(.separator())
+  let open = NSMenuItem(title:"Open Snapline",action:#selector(openWorkspace),keyEquivalent:""); open.target = self; menu.addItem(open)
+  let image = NSMenuItem(title:"Open Image…",action:#selector(openImage),keyEquivalent:""); image.target = self; menu.addItem(image)
+  let settings = NSMenuItem(title:"Settings…",action:#selector(openSettings),keyEquivalent:""); settings.target = self; menu.addItem(settings)
+  menu.addItem(.separator())
+  menu.addItem(withTitle:"Quit Snapline",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+ }
+ @objc private func captureFromMenu(_ sender: NSMenuItem) { if let mode = sender.representedObject as? String { Studio.shared.capture(mode) } }
+ @objc private func openWorkspace() { showWorkspace() }
+ @objc private func openImage() { showWorkspace(); Studio.shared.open() }
+ @objc private func openSettings() { showWorkspace(); Studio.shared.settings = true }
  private func showWorkspace() {
   guard let window = workspace else { return }
   NSApp.unhide(nil)
@@ -997,7 +1044,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
   showWorkspace()
   return true
  }
- // Capture temporarily orders every window out; keep the utility alive.
+ // Closing the window leaves Snapline running in the menu bar.
  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 @main enum SnaplineApp {

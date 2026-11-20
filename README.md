@@ -21,3 +21,5 @@ Validation: `--demo --screenshot shots/editor.png` renders an original example i
 Storage visibility: the export panel explains that unsaved captures live only in memory until quit. After PNG export it shows the full last saved path and Show in Finder for the selected capture, with a reminder to save again after edits.
 
 Editor update: the Counter tool places a number and opens a note field beside it; notes are listed in a white column to the right of the capture and are part of Copy, Save PNG and Pin. Click a number or its note to edit or delete it; remaining numbers renumber. The Text tool types directly on the capture. Color and width changes apply to the selected mark immediately (one undo step per burst). Tool keys: V select, A arrow, R rectangle, O ellipse, L line, F fill, H highlight, N counter, D draw, T text, X redact; Delete removes the selected mark and Escape deselects.
+
+Menu bar: Snapline runs as a menu bar app with no Dock icon. The viewfinder icon in the menu bar offers Capture Area, Capture Window, Capture Screen, Open Snapline, Open Image, Settings and Quit. Closing the window leaves it running; Command-Q or Quit Snapline ends it.
