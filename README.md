@@ -12,7 +12,7 @@ Image check: `.build/debug/Snapline --screenshot shots/now.png`
 
 Working: native area/window/fullscreen capture through the macOS screenshot utility, timer, image opening and file drop, arrows/rectangles/text/solid redaction, undo/redo, flattened PNG saving, clipboard, floating pins, Vision OCR and session capture list. Capture shortcuts can be recorded in Settings, checked for duplicate/standard conflicts, restored to defaults, and saved between launches. Capture shortcuts work system-wide; unavailable combinations are reported in Settings. History supports search, inline rename and right-click deletion, with annotations and undo/redo preserved per capture. Command-O/V/S/Z, Shift-Command-Z and Command-comma support everyday actions.
 
-Early release limitations: capture adapter currently uses screencapture rather than ScreenCaptureKit. No thumbnail drag export, blur, document persistence, background export, scrolling, QR, custom actions, URL scheme, App Intents, updater, signing or notarization. History is session-only. Full roadmap remains in the supplied project specification. The inspector and export use solid redaction for safe irreversible removal.
+Early release limitations: capture adapter currently uses screencapture rather than ScreenCaptureKit. No thumbnail drag export, document persistence, background export, scrolling, QR, custom actions, URL scheme, App Intents, updater, signing or notarization. History is session-only. Full roadmap remains in the supplied project specification. The inspector and export use solid redaction for safe irreversible removal.
 
 All interface artwork uses system symbols and original layout. License decision remains open; no third-party assets or dependencies included.
 
@@ -24,7 +24,9 @@ Validation: `--demo --screenshot shots/editor.png` renders an original example i
 
 Storage visibility: the export panel explains that unsaved captures live only in memory until quit. After PNG export it shows the full last saved path and Show in Finder for the selected capture, with a reminder to save again after edits.
 
-Editor update: the Counter tool places a number and opens a note field beside it; notes are listed in a white column to the right of the capture and are part of Copy, Save PNG and Pin. Click a number or its note to edit or delete it; remaining numbers renumber. The Text tool types directly on the capture. Color and width changes apply to the selected mark immediately (one undo step per burst). Tool keys: V select, A arrow, R rectangle, O ellipse, L line, F fill, H highlight, N counter, D draw, T text, X redact; Delete removes the selected mark and Escape deselects.
+Editor update: the Counter tool places a number and opens a note field beside it; notes are listed in a white column to the right of the capture and are part of Copy, Save PNG and Pin. Click a number or its note to edit or delete it; remaining numbers renumber. The Text tool types directly on the capture. Color and width changes apply to the selected mark immediately (one undo step per burst). Tool keys: V select, A arrow, R rectangle, O ellipse, L line, F fill, H highlight, N counter, D draw, T text, B blur, P pixelate, X redact; Delete removes the selected mark and Escape deselects.
+
+Blur and Pixelate: drag over an area to blur or pixelate it. Line width sets the strength (blur radius or block size). The effect uses the capture's own pixels, clamped at the area's edges so nothing outside leaks in, and it is flattened into Copy, Save and Pin like any other mark. For passwords and personal details Redact is still the safer choice, since a light blur can sometimes be reversed.
 
 Menu bar: Snapline runs as a menu bar app with no Dock icon. The viewfinder icon in the menu bar offers Capture Area, Capture Window, Capture Screen, Open Snapline, Open Image, Settings and Quit. Closing the window leaves it running; Command-Q or Quit Snapline ends it.
 

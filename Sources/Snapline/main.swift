@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import ScreenCaptureKit
 import Vision
+import CoreImage.CIFilterBuiltins
 import Carbon
 
 struct Mark: Identifiable { let id = UUID(); var tool: String; var start: CGPoint; var end: CGPoint; var text: String = "Note"; var points: [CGPoint] = []; var tint: NSColor = .systemPurple; var width: CGFloat = 4; var note: String = "" }
@@ -413,6 +414,7 @@ final class GlobalShortcuts {
  case "textformat": (m.text as NSString).draw(at:CGPoint(x:a.x,y:a.y-28),withAttributes:[.font:Studio.textFont(m),.foregroundColor:m.tint])
  case "number.circle": badge(m,center:a,diameter:32)
  case "drop.halffull": NSColor.black.setFill(); r.fill()
+ case "aqi.medium", "squareshape.split.3x3": obscure(m,in:r,lift:lift,density:density,source:pixels)
  default:
  path.move(to:a);path.line(to:b)
  if m.tool != "line.diagonal" { let angle = atan2(b.y-a.y,b.x-a.x); let l = max(14,m.width*4); path.move(to:CGPoint(x:b.x-l*cos(angle-0.5),y:b.y-l*sin(angle-0.5)));path.line(to:b);path.line(to:CGPoint(x:b.x-l*cos(angle+0.5),y:b.y-l*sin(angle+0.5))) };path.stroke()
@@ -429,6 +431,23 @@ final class GlobalShortcuts {
  }
  }
  NSGraphicsContext.restoreGraphicsState(); let result = NSImage(size:canvas); result.addRepresentation(bitmap); return result
+ }
+ // Blur and Pixelate work on the capture's own pixels inside the area, clamped at its edges so nothing from outside bleeds in.
+ // Line width sets the strength. The result is flattened into the copied or saved image like any other mark.
+ static let effects = CIContext()
+ func obscure(_ m: Mark, in r: NSRect, lift: CGFloat, density: CGFloat, source: CGImage?) {
+  guard let source, r.width >= 1, r.height >= 1 else { return }
+  let input = CIImage(cgImage:source)
+  let region = CGRect(x:r.minX*density,y:(r.minY-lift)*density,width:r.width*density,height:r.height*density).integral.intersection(input.extent)
+  guard !region.isEmpty else { return }
+  let strength = Float(max(6,m.width*3)*density)
+  let clamped = input.cropped(to:region).clampedToExtent()
+  let output: CIImage?
+  // Pixellate alone samples one pixel per block, which leaves thin text as scattered dots; blurring first gives each block its average color.
+  if m.tool == "squareshape.split.3x3" { let soften = CIFilter.gaussianBlur(); soften.inputImage = clamped; soften.radius = strength/2; let f = CIFilter.pixellate(); f.inputImage = soften.outputImage?.cropped(to:region).clampedToExtent(); f.scale = strength; f.center = region.origin; output = f.outputImage }
+  else { let f = CIFilter.gaussianBlur(); f.inputImage = clamped; f.radius = strength; output = f.outputImage }
+  guard let output, let result = Studio.effects.createCGImage(output.cropped(to:region),from:region,format:.RGBA8,colorSpace:source.colorSpace ?? CGColorSpace(name:CGColorSpace.sRGB)) else { return }
+  NSGraphicsContext.current?.cgContext.draw(result,in:CGRect(x:region.minX/density,y:lift+region.minY/density,width:region.width/density,height:region.height/density))
  }
  func badge(_ m: Mark, center: CGPoint, diameter: CGFloat) {
  let circle = NSBezierPath(ovalIn:NSRect(x:center.x-diameter/2,y:center.y-diameter/2,width:diameter,height:diameter))
@@ -486,6 +505,8 @@ let tools: [(icon: String, title: String, key: String, hint: String)] = [
  ("number.circle","Counter","n","Click to place the next number and type its note. Drag a number to move it; click it or its note to edit or delete it"),
  ("pencil","Draw","d","Drag to draw freehand"),
  ("textformat","Text","t","Click where the text should start, then type. Click text with Select to change it"),
+ ("aqi.medium","Blur","b","Drag to blur an area. Line width sets the strength"),
+ ("squareshape.split.3x3","Pixelate","p","Drag to pixelate an area. Line width sets the block size"),
  ("drop.halffull","Redact","x","Drag to black out an area for good")
 ]
 // A tool's identifier is also its symbol, except Draw: a pencil reads as the highlighter at this size, so it shows the freehand squiggle Preview uses for Sketch.
@@ -651,7 +672,7 @@ struct ContentView: View {
     Divider()
     group("Selection") {
      Button(role:.destructive) { s.deleteMark() } label: { Label("Delete Mark",systemImage:"trash").frame(maxWidth:.infinity) }.disabled(s.selectedMark == nil).help("Delete the selected mark (⌫)")
-     Text(s.tool == "drop.halffull" ? "Redaction is burned into the copied and saved image. It cannot be recovered from the file." : s.selectedMark == nil ? "To change a mark, choose Select and click it." : "Drag the mark to move it. Color and width changes apply right away.")
+     Text(s.tool == "drop.halffull" ? "Redaction is burned into the copied and saved image. It cannot be recovered from the file." : ["aqi.medium","squareshape.split.3x3"].contains(s.tool) ? "Line width sets the strength. For passwords or personal details, Redact is the only option that cannot be undone by sharpening." : s.selectedMark == nil ? "To change a mark, choose Select and click it." : "Drag the mark to move it. Color and width changes apply right away.")
       .font(.system(size:11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
     }
     Divider()
@@ -988,6 +1009,14 @@ extension ContentView {
  let bitmap = NSBitmapImageRep(data:redacted.tiffRepresentation!)!
  let center = bitmap.colorAt(x:bitmap.pixelsWide/2,y:bitmap.pixelsHigh/2)!.usingColorSpace(.deviceRGB)!
  check(center.redComponent < 0.01 && center.greenComponent < 0.01 && center.blueComponent < 0.01)
+ // Pixelate and Blur change the pixels inside their area and leave the rest alone.
+ let stripes = NSImage(size:NSSize(width:100,height:100)); stripes.lockFocus(); NSColor.white.setFill(); NSRect(x:0,y:0,width:100,height:100).fill(); NSColor.black.setFill(); for x in stride(from:0,to:100,by:4) { NSRect(x:x,y:0,width:2,height:100).fill() }; stripes.unlockFocus()
+ for tool in ["aqi.medium","squareshape.split.3x3"] {
+  let out = NSBitmapImageRep(data:s.render(stripes,marks:[Mark(tool:tool,start:CGPoint(x:0.2,y:0.2),end:CGPoint(x:0.8,y:0.8),width:4)]).tiffRepresentation!)!
+  let inside = (40..<48).map { out.colorAt(x:$0*out.pixelsWide/100,y:out.pixelsHigh/2)!.usingColorSpace(.deviceRGB)!.redComponent }
+  let outside = (2..<10).map { out.colorAt(x:$0*out.pixelsWide/100,y:out.pixelsHigh/10)!.usingColorSpace(.deviceRGB)!.redComponent }
+  check(inside.max()! - inside.min()! < 0.5 && outside.max()! - outside.min()! > 0.9)
+ }
  check(CapturePreferences().destination == "Thumbnail" && CapturePreferences().copyAutomatically)
  check(CaptureWorkflow().modes["Area"]?.destination == "Markup" && CaptureWorkflow().modes["Window"]?.destination == "Markup" && CaptureWorkflow().modes["Fullscreen"]?.destination == "Thumbnail")
  var counter = Mark(tool:"number.circle",start:CGPoint(x:0.2,y:0.5),end:CGPoint(x:0.2,y:0.5),text:"1",tint:.systemRed)
@@ -1021,7 +1050,7 @@ extension ContentView {
  check(s.copy(to:board) && board.types?.first == .png && board.data(forType:.png)?.prefix(4) == Data([0x89,0x50,0x4E,0x47]))
  board.releaseGlobally()
  guard failures == 0 else { fflush(stdout); exit(1) }
- print("PASS: style undo, deletion undo, flattened redaction, counter notes, default capture flow, PNG clipboard")
+ print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, counter notes, default capture flow, PNG clipboard")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
  NSApp.terminate(nil)
  }
