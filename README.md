@@ -12,6 +12,8 @@ Image check: `.build/debug/Snapline --screenshot shots/now.png`
 
 Working: native area/window/fullscreen capture through the macOS screenshot utility, timer, image opening and file drop, arrows/rectangles/text/solid redaction, undo/redo, flattened PNG saving, clipboard, floating pins, Vision OCR and session capture list. Capture shortcuts can be recorded in Settings, checked for duplicate/standard conflicts, restored to defaults, and saved between launches. Capture shortcuts work system-wide; unavailable combinations are reported in Settings. History supports search, inline rename and right-click deletion, with annotations and undo/redo preserved per capture. Command-O/V/S/Z, Shift-Command-Z and Command-comma support everyday actions.
 
+In Settings, capture shortcuts can use punctuation keys with Command, Control, or Option. Try Option-comma, Option-period, or Option-slash. Command-comma opens Settings.
+
 Early release limitations: capture adapter currently uses screencapture rather than ScreenCaptureKit. No thumbnail drag export, document persistence, background export, scrolling, QR, custom actions, URL scheme, App Intents, updater, signing or notarization. History is session-only. Full roadmap remains in the supplied project specification. The inspector and export use solid redaction for safe irreversible removal.
 
 All interface artwork uses system symbols and original layout. License decision remains open; no third-party assets or dependencies included.

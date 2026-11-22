@@ -32,6 +32,17 @@ struct CaptureShortcut: Codable, Equatable {
  var flags: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: modifiers) }
  var label: String { (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "") + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "") + key.uppercased() }
  static let defaults: [String: CaptureShortcut] = ["Area": .init(key: "2", code: 19, modifiers: NSEvent.ModifierFlags([.command,.shift]).rawValue), "Window": .init(key: "3", code: 20, modifiers: NSEvent.ModifierFlags([.command,.shift]).rawValue), "Fullscreen": .init(key: "4", code: 21, modifiers: NSEvent.ModifierFlags([.command,.shift]).rawValue)]
+ private static let recordableCharacters = CharacterSet.alphanumerics.union(.punctuationCharacters).union(.symbols)
+
+ static func recorded(from event: NSEvent, flags: NSEvent.ModifierFlags) -> CaptureShortcut? {
+  guard !flags.intersection([.command, .control, .option]).isEmpty else { return nil }
+  // Prefer the base key so the label shows Shift only as a modifier.
+  let characters = [event.characters(byApplyingModifiers: []), event.charactersIgnoringModifiers]
+  guard let key = characters.compactMap({ $0?.lowercased() }).first(where: { key in
+   key.count == 1 && key.unicodeScalars.allSatisfy(recordableCharacters.contains)
+  }) else { return nil }
+  return CaptureShortcut(key: key, code: event.keyCode, modifiers: flags.rawValue)
+ }
 }
 final class GlobalShortcuts {
  var handler: EventHandlerRef?
@@ -235,9 +246,12 @@ final class GlobalShortcuts {
    let flags = event.modifierFlags.intersection([.command,.shift,.option,.control])
    if let action = self.recording {
     if event.keyCode == 53 { self.recording = nil; return nil }
-    guard !flags.intersection([.command,.control,.option]).isEmpty, let key = event.charactersIgnoringModifiers?.lowercased(), key.count == 1, key.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) else { self.shortcutMessage = "Use a letter or number with Command, Control or Option."; return nil }
-    let candidate = CaptureShortcut(key: key, code: event.keyCode, modifiers: flags.rawValue)
+    guard let candidate = CaptureShortcut.recorded(from: event, flags: flags) else {
+     self.shortcutMessage = "Use a letter, number, or symbol with Command, Control, or Option."
+     return nil
+    }
     if self.shortcuts.contains(where: { $0.key != action && $0.value.code == candidate.code && $0.value.modifiers == candidate.modifiers }) { self.shortcutMessage = "That combination is already assigned to another capture."; return nil }
+    let key = candidate.key
     if flags == .command && ["o","v","c","s","z","q","w",","].contains(key) || flags == [.command,.shift] && key == "z" { self.shortcutMessage = "That combination is reserved for a standard app action."; return nil }
     var proposed = self.shortcuts; proposed[action] = candidate
     if self.updateShortcuts(proposed) { self.recording = nil; self.shortcutMessage = "Shortcut saved. Works in every app." }; return nil
