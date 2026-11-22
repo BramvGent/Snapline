@@ -1,50 +1,48 @@
 # Snapline interface
 
-Snapline is a tool people open dozens of times a day to capture, mark up and send a screenshot. The interface is built around that loop: capture on the left, the image in the middle, style and export on the right. Nothing on screen is there to sell the app.
+Snapline is a tool people open dozens of times a day to capture, mark up and send a screenshot. The interface is meant to feel like part of macOS: it is assembled from the system's own window, toolbar, sidebar and controls, and it adds as little of its own drawing as it can. Nothing on screen is there to sell the app.
 
-## The stage
+## Principles
 
-The stage (the area behind the image) is near white, with a barely-there wash of the accent violet and a fine grain over it. Captures sit on it with a hairline outline and a soft shadow so light screenshots still have an edge. All other chrome is flat white or pale lavender so the stage and the capture stay the focus.
-
-The empty stage is drawn as a selection marquee with corner handles, a size tag and guide lines running to the edges. It is the first thing you do in the app, and it is where the name comes from.
-
-## Tokens
-
-| Token | Hex | Use |
-| --- | --- | --- |
-| ink | #17123A | Text, selected segments |
-| muted | #6B6788 | Secondary text, idle icons |
-| surface | #F5F3FC | Sidebar, fields, settings background |
-| rule | #E2DEF1 | Hairlines and control outlines |
-| violet | #736BEB | The one accent: primary actions, active tool, selection, tint |
-| accentTint | #E6E3FA | Near-white partner of the accent: logo tile, marquee outline, thumbnail outline |
-| markPink | #FF2E93 | Default annotation color; marks stay vivid so they read on any capture |
-| amber | #F59938 | "Not saved" marker |
-| mint | #12C99B | Ready and saved markers |
-| stageLight | #FBFAFE | Stage base |
-| tile | #EDEBF7 | Behind thumbnails |
-| stage | #1C1833 | Floating preview only |
-
-There are no gradients in the chrome. Solid violet means one of two things: "this is the primary action" (Capture area, Save PNG, Done, Edit on the thumbnail) or "this is the current selection" (active tool, open capture ring, selected mark handle, shortcut recorder while it listens).
-
-## Type
-
-SF Pro Expanded, bold, for the wordmark, the capture name and section titles. Standard SF Pro for every control and all body text. Numbers that change (dimensions, shortcuts, widths) use tabular digits. Labels are sentence case.
+- Standard parts first. The window is a split view with a system sidebar and a unified toolbar. Buttons, pickers, switches, sliders, the search field and the settings form are the stock controls, unstyled.
+- The system decides the look. Colors are semantic (label, secondary label, separator, window background), so the app follows light and dark mode, increased contrast and the accent color chosen in System Settings. There is no brand color.
+- The capture is the only thing with weight. It sits on a recessed stage with a hairline edge and a soft shadow. Everything else is flat.
+- Accent means one of two things: "this is the default action" (Capture Area on the empty stage, Copy in quick markup, Done in Settings) or "this is the current selection" (active tool, selected capture, selected mark, a shortcut being recorded).
 
 ## Layout
 
-    sidebar (252)        | top bar: name, size, saved state | Open, Copy, Save PNG
-    capture buttons      |----------------------------------+---------------------
-    this session's list  | stage with floating tool dock    | inspector (236)
-    settings             | status bar: status, tool hint    |
+    sidebar (220 to 320)  | toolbar: name, size and saved state | capture, open, copy, save, search, inspector
+    All Captures          |-------------------------------------+------------------------------------------
+    This Session          | stage with the floating tool bar    | inspector (250)
+    Settings              | status line: result, tool hint      |
 
-- Sidebar: three capture buttons with their live shortcuts, then every capture from this session as a one-click list. The grid button opens All captures for search, rename and delete.
-- Top bar: the capture name is editable in place. An orange dot means the capture only exists in memory; mint means it was saved.
-- Dock: tools, undo and redo, floating over the stage.
-- Inspector: color swatches, width, text, apply or delete for the selected mark, capture delay per mode, then Copy text from image and Pin above windows.
-- Status bar: the last result on the left, a one-line hint for the active tool on the right.
+- Sidebar: All Captures at the top, then every capture from this session with a thumbnail and the time it was taken. An orange dot marks a capture that only exists in memory. Right-click a capture to rename or delete it. Settings sits at the bottom left, where Notes and Reminders keep their own secondary button.
+- Toolbar: the window title is the capture name and the subtitle its pixel size and saved state. The three capture buttons carry their current shortcut in the tooltip. Typing in the search field switches to All Captures and filters by name.
+- Stage: the capture, with the tool bar floating over the bottom edge on the system material. With nothing open the stage shows the standard empty state: a symbol, a title, one line of explanation and the two ways to start.
+- Inspector: color, line width, the selected mark, the capture timer, then Copy Text and Pin Above Windows. After a save it also shows where the file went. The toolbar button on the far right hides it.
+- Status line: the last result on the left, a one-line hint for the active tool on the right.
+- All Captures: a grid of thumbnails with editable names, like a Finder icon view.
+- Settings: a grouped form in a sheet, laid out like a pane of System Settings.
 
-Controls in the top bar sit below the first 30 points of the window so the transparent title bar never swallows a click.
+Quick markup and the floating thumbnail are always dark, like the system's own screenshot controls, because they sit on top of whatever is on screen rather than inside a window.
+
+## Tokens
+
+| Token | Source | Use |
+| --- | --- | --- |
+| Text | `Color.primary`, `.secondary`, `.tertiary` | Labels, supporting text, shortcut glyphs |
+| Accent | `Color.accentColor` | Default actions and current selection |
+| hairline | `NSColor.separatorColor` | Dividers and outlines |
+| windowBackground | `NSColor.windowBackgroundColor` | Inspector and status line |
+| fieldBackground | `NSColor.textBackgroundColor` | All Captures, the text field on the canvas |
+| stageColor | 90% white in light mode, 11.5% white in dark mode | The stage, one step below the window background |
+| Materials | `.regularMaterial`, the sidebar and HUD materials | Tool bar, sidebar, quick markup backdrop, floating thumbnail |
+
+Annotation colors are the nine swatches in the inspector: red, orange, yellow, green, blue, purple, pink, black and white, plus a custom color. They are fixed values rather than dynamic system colors, so an exported image looks the same whichever appearance it was made in. Red is the default.
+
+## Type
+
+San Francisco throughout, at the sizes the system text styles give. Buttons, menu items and section titles use title case; explanations and status messages are sentences. Numbers that change (dimensions, shortcuts, widths) use tabular digits.
 
 ## Checking changes
 
@@ -52,3 +50,7 @@ Controls in the top bar sit below the first 30 points of the window so the trans
     .build/debug/Snapline --demo --screenshot shots/editor.png
     .build/debug/Snapline --demo --history --screenshot shots/history.png
     .build/debug/Snapline --demo --settings --screenshot shots/settings.png
+    .build/debug/Snapline --demo --markup --screenshot shots/markup.png
+    .build/debug/Snapline --demo --thumbnail --screenshot shots/thumbnail.png
+
+Add `--dark` to any of these to check the dark appearance without changing the system setting. The picture is drawn from the view tree, so materials come out flat (the sidebar and tool bar are translucent on screen), and controls show their accent color only while the window is frontmost.

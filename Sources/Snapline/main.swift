@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import ScreenCaptureKit
 import Vision
 import Carbon
@@ -14,11 +15,14 @@ struct CapturePreferences: Codable {
  var windowShadow = true
 }
 struct CaptureWorkflow: Codable {
- var modes = Dictionary(uniqueKeysWithValues: ["Area", "Window", "Fullscreen"].map { ($0, CapturePreferences()) })
+ // Area and Window open quick markup by default; a full-screen capture is too large to mark up in place, so it keeps the thumbnail.
+ var modes = ["Area": CapturePreferences(destination: "Markup"), "Window": CapturePreferences(destination: "Markup"), "Fullscreen": CapturePreferences()]
  var corner = "Bottom right"
  var duration = 4
  var thumbnailWidth = 220
  var sound = false
+ // Missing (nil) in preferences saved before quick markup existed, so they can be moved over once.
+ var quickMarkup: Bool? = true
 }
 struct CaptureShortcut: Codable, Equatable {
  var key: String
@@ -82,6 +86,7 @@ final class GlobalShortcuts {
  @Published var delay = 0
  @Published var workflow = CaptureWorkflow() { didSet { if let data = try? JSONEncoder().encode(workflow) { UserDefaults.standard.set(data, forKey: "captureWorkflow") } } }
  @Published var settingsMode = "Area"
+ @Published var inspector = true
  weak var editorWindow: NSWindow?
  var preview: NSPanel?
  var previewDismissal: DispatchWorkItem?
@@ -101,8 +106,65 @@ final class GlobalShortcuts {
   preview = panel; panel.orderFrontRegardless()
   if workflow.duration > 0 { let work = DispatchWorkItem { [weak self] in self?.dismissPreview() }; previewDismissal = work; DispatchQueue.main.asyncAfter(deadline:.now()+Double(workflow.duration),execute:work) }
  }
+ // Quick markup: right after a capture the screen pauses behind a dimmed, blurred backdrop with the capture and the tool dock in front.
+ static let markupTitle = "Snapline Quick Markup"
+ var markup: NSPanel?
+ var markupAutoCopy = false
+ var markupRestore: (() -> Void)?
+ func showMarkup(_ id: UUID, screen: NSScreen?, autoCopy: Bool, restore: (() -> Void)?) {
+  dismissPreview(); dismissMarkup()
+  select(id); settings = false
+  markupAutoCopy = autoCopy; markupRestore = restore
+  let frame = (screen ?? NSScreen.main)?.frame ?? NSRect(x:0,y:0,width:1440,height:900)
+  let panel = MarkupPanel(contentRect:frame, styleMask:[.borderless], backing:.buffered, defer:false)
+  panel.title = Studio.markupTitle
+  panel.isReleasedWhenClosed = false; panel.level = .statusBar; panel.collectionBehavior = [.moveToActiveSpace,.fullScreenAuxiliary]
+  panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = false
+  panel.contentView = NSHostingView(rootView: QuickMarkupView(s:self))
+  panel.setFrame(frame, display:true)
+  markup = panel
+  NSApp.activate(ignoringOtherApps:true); panel.makeKeyAndOrderFront(nil)
+  status = "Mark up your capture. Return copies, Escape finishes."
+ }
+ func dismissMarkup() { finishNote(); markup?.orderOut(nil); markup = nil }
+ // Finishing keeps the marks in the session. With automatic copy on, the clipboard gets the marked-up version so it never holds a stale original.
+ func finishMarkup(copy force: Bool = false) {
+  guard markup != nil else { return }
+  finishNote()
+  let copied = (force || (markupAutoCopy && !marks.isEmpty)) && copy()
+  dismissMarkup()
+  let restore = markupRestore; markupRestore = nil; restore?()
+  if copied { status = "Copied with annotations" }
+ }
+ func editFromMarkup() { guard let id = selected else { return }; markupRestore = nil; dismissMarkup(); showEditor(id) }
+ func saveFromMarkup() { markupRestore = nil; dismissMarkup(); if let id = selected { showEditor(id) }; save() }
  @Published var selectedMark: UUID?
- @Published var lineWidth: Double = 4
+ // The number note or text being typed. Kept here rather than in the canvas, so copying, saving, pinning or switching captures
+ // commits what is in the open box instead of leaving it out of the image.
+ @Published var editingNote: UUID?
+ @Published var noteDraft = ""
+ // While you type, the canvas previews the text or note live.
+ var noteBeingEdited: Mark? {
+  guard var m = marks.first(where:{$0.id == editingNote}) else { return nil }
+  let typed = noteDraft.trimmingCharacters(in:.whitespaces)
+  if m.tool == "textformat" { m.text = typed } else { m.note = typed }
+  return m
+ }
+ func finishNote(save: Bool = true) {
+  guard let id = editingNote else { return }
+  editingNote = nil
+  guard let i = marks.firstIndex(where:{$0.id == id}) else { return }
+  let typed = noteDraft.trimmingCharacters(in:.whitespaces)
+  if marks[i].tool == "textformat" {
+   // Text that ends up empty is removed, so cancelled or cleared text leaves nothing invisible behind.
+   let final = save ? typed : marks[i].text
+   if final.isEmpty { selectedMark = id; deleteMark() }
+   else if final != marks[i].text { var next = marks; next[i].text = final; commit(next) }
+  } else if save, marks[i].note != typed { var next = marks; next[i].note = typed; commit(next) }
+ }
+ func deleteEditingNote() { guard let id = editingNote else { return }; editingNote = nil; selectedMark = id; deleteMark() }
+ // Color and width changes apply to the selected mark at once, from the inspector and from quick markup alike.
+ @Published var lineWidth: Double = 4 { didSet { if lineWidth != oldValue { applyStyle { $0.width = lineWidth } } } }
  var undoStates: [[Mark]] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].undo = undoStates } } }
  func commit(_ next: [Mark]) { undoStates.append(marks); marks = next; redoMarks = []; lastStyleEdit = nil }
  var lastStyleEdit: (id: UUID, at: Date)?
@@ -131,9 +193,8 @@ final class GlobalShortcuts {
   }
   return marks.reversed().first { $0.tool == "number.circle" && hypot($0.start.x*im.size.width-p.x,$0.start.y*im.size.height-p.y) <= 20 }?.id
  }
- func restyle() { guard let i = marks.firstIndex(where: {$0.id == selectedMark}) else { return }; var next = marks; next[i].tint = NSColor(color); next[i].width = lineWidth; if next[i].tool == "textformat" { next[i].text = text }; commit(next) }
  @Published var text = "Add your note"
- @Published var color: Color = markPink
+ @Published var color: Color = markRed { didSet { if color != oldValue { applyStyle { $0.tint = NSColor(color) } } } }
  @Published var shortcuts = CaptureShortcut.defaults
  @Published var recording: String? { didSet { if recording != nil { globalShortcuts.clear() } else { _ = globalShortcuts.register(shortcuts) } } }
  @Published var shortcutMessage = "Click a shortcut, then press a new combination. Escape cancels."
@@ -141,7 +202,11 @@ final class GlobalShortcuts {
  let globalShortcuts = GlobalShortcuts()
  var keyMonitor: Any?
  init() {
-  if let data = UserDefaults.standard.data(forKey:"captureWorkflow"), let saved = try? JSONDecoder().decode(CaptureWorkflow.self,from:data) { workflow = saved }
+  if let data = UserDefaults.standard.data(forKey:"captureWorkflow"), var saved = try? JSONDecoder().decode(CaptureWorkflow.self,from:data) {
+   // Area and Window still set to the old default thumbnail switch to quick markup once; an explicit Editor or Keep working choice stays.
+   if saved.quickMarkup == nil { for mode in ["Area","Window"] where saved.modes[mode]?.destination == "Thumbnail" { saved.modes[mode]?.destination = "Markup" }; saved.quickMarkup = true }
+   workflow = saved
+  }
   if let data = UserDefaults.standard.data(forKey: "captureShortcuts"), let saved = try? JSONDecoder().decode([String: CaptureShortcut].self, from: data), Set(saved.keys) == Set(CaptureShortcut.defaults.keys) { shortcuts = saved }
  }
  func persistShortcuts() { if let data = try? JSONEncoder().encode(shortcuts) { UserDefaults.standard.set(data, forKey: "captureShortcuts") } }
@@ -177,18 +242,27 @@ final class GlobalShortcuts {
     if self.updateShortcuts(proposed) { self.recording = nil; self.shortcutMessage = "Shortcut saved. Works in every app." }; return nil
    }
    if self.settings { return event }
-   if flags.isEmpty, self.section == "Workspace", self.image != nil, let window = NSApp.keyWindow, window.title == "Snapline", !(window.firstResponder is NSTextView) {
+   if flags.isEmpty, self.section == "Workspace", self.image != nil, let window = NSApp.keyWindow, window === self.editorWindow || window === self.markup, !(window.firstResponder is NSTextView) {
     if event.keyCode == 51 || event.keyCode == 117 { if self.selectedMark != nil { self.deleteMark(); return nil } }
     else if event.keyCode == 53 { if self.selectedMark != nil { self.selectedMark = nil; return nil } }
     else if let key = event.charactersIgnoringModifiers?.lowercased(), let tool = tools.first(where:{$0.key == key}) { self.tool = tool.icon; return nil }
+    // In quick markup, Escape (with nothing selected) finishes and Return copies and finishes.
+    if window === self.markup {
+     if event.keyCode == 53 { self.finishMarkup(); return nil }
+     if event.keyCode == 36 || event.keyCode == 76 { self.finishMarkup(copy:true); return nil }
+    }
    }
    if let action = self.shortcuts.first(where: { $0.value.code == event.keyCode && $0.value.modifiers == flags.rawValue })?.key { if !event.isARepeat { self.capture(action) }; return nil }
    return event
   }
  }
- func select(_ id: UUID) { guard let shot = shots.first(where: {$0.id == id}) else { return }; selected = id; marks = shot.marks; redoMarks = shot.redo; undoStates = shot.undo; selectedMark = nil; section = "Workspace" }
- func remove(_ id: UUID) { shots.removeAll {$0.id == id}; if selected == id { selected = nil; marks = []; redoMarks = []; if let next = shots.first { select(next.id) } }; status = "Capture removed from this session" }
- func paste() { guard let im = NSImage(pasteboard: .general) else { status = "No image on the clipboard"; return }; add(im, name: "Clipboard image") }
+ func nameBinding(_ id: UUID) -> Binding<String> {
+  Binding(get:{ self.shots.first(where:{$0.id == id})?.name ?? "" },set:{ name in if let i = self.shots.firstIndex(where:{$0.id == id}) { self.shots[i].name = name } })
+ }
+ func select(_ id: UUID) { finishNote(); guard let shot = shots.first(where: {$0.id == id}) else { return }; selected = id; marks = shot.marks; redoMarks = shot.redo; undoStates = shot.undo; selectedMark = nil; section = "Workspace" }
+ func remove(_ id: UUID) { finishNote(); shots.removeAll {$0.id == id}; if selected == id { selected = nil; marks = []; redoMarks = []; if let next = shots.first { select(next.id) } }; status = "Capture removed from this session" }
+ // While you type in a field (search, a capture name, a note), Command-V pastes text there instead of adding an image.
+ func paste() { if let field = NSApp.keyWindow?.firstResponder as? NSTextView { field.paste(nil); return }; guard let im = NSImage(pasteboard: .general) else { status = "No image on the clipboard"; return }; add(im, name: "Clipboard image") }
  func undo() { if let previous = undoStates.popLast() { redoMarks.append(marks); marks = previous; selectedMark = nil; lastStyleEdit = nil } }
  func redo() { if let next = redoMarks.popLast() { undoStates.append(marks); marks = next; selectedMark = nil } }
  var savedURL: URL? { shots.first(where: {$0.id == selected})?.savedURL }
@@ -197,17 +271,39 @@ final class GlobalShortcuts {
  @Published var capturing = false
  var pins: [NSWindow] = []
  func load(_ url: URL) { guard let image = NSImage(contentsOf: url) else { status = "This file could not be opened"; return }; add(image, name: url.deletingPathExtension().lastPathComponent) }
- func add(_ image: NSImage, name: String) { let s = Shot(image: image, name: name); shots.insert(s, at: 0); selected = s.id; marks = []; redoMarks = []; undoStates = []; selectedMark = nil; section = "Workspace"; status = "Capture ready. Kept until you quit." }
+ func add(_ image: NSImage, name: String) { finishNote(); let s = Shot(image: image, name: name); shots.insert(s, at: 0); selected = s.id; marks = []; redoMarks = []; undoStates = []; selectedMark = nil; section = "Workspace"; status = "Capture ready. Kept until you quit." }
  func open() { let p = NSOpenPanel(); p.allowedContentTypes = [.png,.jpeg,.heic,.tiff]; if p.runModal() == .OK, let url = p.url { load(url) } }
+ // Without Screen Recording permission, macOS still lets screencapture "succeed" but returns only the wallpaper.
+ // macOS applies a new grant only after a relaunch, so this check stays false until Snapline is reopened.
+ func screenRecordingAllowed() -> Bool {
+  if CGPreflightScreenCaptureAccess() { return true }
+  _ = CGRequestScreenCaptureAccess()
+  let alert = NSAlert()
+  alert.messageText = "Snapline needs Screen Recording permission"
+  alert.informativeText = "Turn on Snapline in System Settings > Privacy & Security > Screen Recording. If it is already on, quit and reopen Snapline: macOS only applies the permission after a restart."
+  alert.addButton(withTitle:"Quit & Reopen"); alert.addButton(withTitle:"Open System Settings"); alert.addButton(withTitle:"Cancel")
+  NSApp.activate(ignoringOtherApps:true)
+  switch alert.runModal() {
+  case .alertFirstButtonReturn: relaunch()
+  case .alertSecondButtonReturn: NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+  default: break
+  }
+  status = "Screen Recording permission needed before capturing"
+  return false
+ }
+ func relaunch() {
+  let p = Process(); p.executableURL = URL(fileURLWithPath:"/bin/sh")
+  p.arguments = ["-c","sleep 1; /usr/bin/open \"$0\"",Bundle.main.bundlePath]
+  try? p.run(); NSApp.terminate(nil)
+ }
  func capture(_ mode: String) {
-  guard !capturing else { return }; capturing = true
+  guard !capturing, screenRecordingAllowed() else { return }; capturing = true
   let preferences = workflow.modes[mode] ?? CapturePreferences()
   settingsMode = mode
-  if editorWindow == nil { editorWindow = NSApp.windows.first(where: { $0.title == "Snapline" }) }
   let wasActive = NSApp.isActive
   let previousApp = NSWorkspace.shared.frontmostApplication
   let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation,$0.frame,false) })
-  dismissPreview()
+  dismissPreview(); dismissMarkup(); markupRestore = nil
   status = preferences.delay > 0 ? "Capturing \(mode.lowercased()) in \(preferences.delay) seconds…" : "Preparing \(mode.lowercased()) capture…"
   let windows = NSApp.windows.filter { $0.isVisible }; windows.forEach {$0.orderOut(nil)}
   DispatchQueue.main.asyncAfter(deadline: .now() + Double(preferences.delay) + 0.4) {
@@ -229,6 +325,12 @@ final class GlobalShortcuts {
       let copied = preferences.copyAutomatically && self.copy()
       if self.workflow.sound { NSSound(named:"Pop")?.play() }
       if preferences.destination == "Editor", let id = self.selected { self.showEditor(id) }
+      else if preferences.destination == "Markup", let id = self.selected {
+       // When finished, hand focus back to wherever you were: the Snapline windows you had open, or the app you were in.
+       self.showMarkup(id,screen:screen,autoCopy:preferences.copyAutomatically,restore:{ [weak self] in
+        if wasActive { windows.forEach { $0.orderFront(nil) }; self?.editorWindow?.makeKeyAndOrderFront(nil) } else { NSApp.deactivate(); previousApp?.activate(options:[]) }
+       })
+      }
       else {
        if wasActive { NSApp.deactivate() } else { previousApp?.activate(options:[]) }
        self.status = copied ? "Copied to clipboard. Click the thumbnail to edit." : "Capture added to this session"
@@ -244,6 +346,8 @@ final class GlobalShortcuts {
   }
  }
 
+ // The image as copied, saved or pinned: any text still being typed is committed first.
+ func flattened() -> NSImage? { finishNote(); return output() }
  func output(extra: Mark? = nil) -> NSImage? {
  guard let im = image else { return nil }
  return render(im, marks: marks.filter { $0.id != extra?.id } + (extra.map { [$0] } ?? []))
@@ -338,33 +442,38 @@ final class GlobalShortcuts {
  (m.text as NSString).draw(at:CGPoint(x:center.x-size.width/2,y:center.y-size.height/2),withAttributes:style)
  }
  static func textFont(_ m: Mark) -> NSFont { NSFont.boldSystemFont(ofSize:max(14,m.width*5)) }
- func save() { guard let im = output(),let t = im.tiffRepresentation,let rep = NSBitmapImageRep(data:t),let data = rep.representation(using:.png,properties:[:]) else {return}; let p = NSSavePanel();p.allowedContentTypes = [.png];p.nameFieldStringValue = "Snapline-\(Int(Date().timeIntervalSince1970)).png"; if p.runModal() == .OK,let url=p.url { do {try data.write(to:url); if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].savedURL = url }; status="Saved to \(url.path)"} catch {status=error.localizedDescription} } }
- @discardableResult func copy() -> Bool { guard let im=output() else{return false}; NSPasteboard.general.clearContents(); let success = NSPasteboard.general.writeObjects([im]);status = success ? "Copied to clipboard" : "Clipboard unavailable. Your capture is still in this session."; return success }
- func pin() { guard let im=output() else{return};let w=NSWindow(contentRect:NSRect(x:100,y:100,width:480,height:320),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false);w.title="Pinned capture";w.level = .floating; let view=NSImageView();view.image=im;view.imageScaling = .scaleProportionallyUpOrDown;w.contentView=view;w.isReleasedWhenClosed=false;w.makeKeyAndOrderFront(nil);pins.append(w);status="Pinned above other windows" }
+ // PNG keeps text and UI edges sharp and is what chat apps like Discord and Slack expect. The bitmap's point size is kept,
+ // so Retina captures carry 144 dpi and paste at their on-screen size in apps that read it.
+ static func pngData(_ im: NSImage) -> Data? {
+  let rep = (im.representations.first as? NSBitmapImageRep) ?? im.tiffRepresentation.flatMap { NSBitmapImageRep(data:$0) }
+  return rep?.representation(using:.png,properties:[:])
+ }
+ func save() { guard let im = flattened(),let data = Studio.pngData(im) else {return}; let p = NSSavePanel();p.allowedContentTypes = [.png];p.nameFieldStringValue = "Snapline-\(Int(Date().timeIntervalSince1970)).png"; if p.runModal() == .OK,let url=p.url { do {try data.write(to:url); if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].savedURL = url }; status="Saved to \(url.path)"} catch {status=error.localizedDescription} } }
+ // The clipboard gets PNG data only. Writing the NSImage put an uncompressed TIFF there, often tens of MB for a Retina capture, which chat apps then had to convert.
+ @discardableResult func copy(to pasteboard: NSPasteboard = .general) -> Bool {
+  guard let im = flattened(), let png = Studio.pngData(im) else { return false }
+  pasteboard.clearContents()
+  let success = pasteboard.setData(png,forType:.png)
+  status = success ? "Copied to clipboard as PNG" : "Clipboard unavailable. Your capture is still in this session."
+  return success
+ }
+ func pin() { guard let im=flattened() else{return};let w=NSWindow(contentRect:NSRect(x:100,y:100,width:480,height:320),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false);w.title="Pinned capture";w.level = .floating; let view=NSImageView();view.image=im;view.imageScaling = .scaleProportionallyUpOrDown;w.contentView=view;w.isReleasedWhenClosed=false;w.makeKeyAndOrderFront(nil);pins.append(w);status="Pinned above other windows" }
  func ocr() { guard let im=image,let cg=im.cgImage(forProposedRect:nil,context:nil,hints:nil) else{return}; let request=VNRecognizeTextRequest();do {try VNImageRequestHandler(cgImage:cg).perform([request]);let text=(request.results ?? []).compactMap{$0.topCandidates(1).first?.string}.joined(separator:"\n");NSPasteboard.general.clearContents();NSPasteboard.general.setString(text,forType:.string);status=text.isEmpty ? "No text found" : "Recognized text copied"}catch{status=error.localizedDescription} }
 }
 // Interface tokens. See DESIGN.md for the reasoning behind them.
-let ink = Color(red:0.09,green:0.07,blue:0.23)
-let muted = Color(red:0.42,green:0.40,blue:0.53)
-let surface = Color(red:0.96,green:0.953,blue:0.988)
-let rule = Color(red:0.886,green:0.87,blue:0.945)
-let violet = Color(red:0.45,green:0.42,blue:0.92)
-let markPink = Color(red:1,green:0.18,blue:0.576)
-let amber = Color(red:0.96,green:0.6,blue:0.22)
-let mint = Color(red:0.07,green:0.79,blue:0.61)
-let stage = Color(red:0.11,green:0.095,blue:0.2)
-let stageLight = Color(red:0.985,green:0.982,blue:0.996)
-let tile = Color(red:0.93,green:0.92,blue:0.97)
-// One accent hue. `accentFill` sits behind white text; `accentTint` is its near-white partner for outlines and tiles.
-let accentFill = violet
-let accentTint = Color(red:0.9,green:0.89,blue:0.98)
-func display(_ size: CGFloat, _ weight: Font.Weight = .bold) -> Font { .system(size:size,weight:weight).width(.expanded) }
-
+// Chrome is drawn with the system's semantic colors, materials and controls, so it follows light and dark mode and the accent color set in System Settings.
+let hairline = Color(nsColor:.separatorColor)
+let windowBackground = Color(nsColor:.windowBackgroundColor)
+let fieldBackground = Color(nsColor:.textBackgroundColor)
+// The stage sits a step below the window background in both appearances, so the capture reads as the raised thing.
+let stageColor = Color(nsColor:NSColor(name:nil) { $0.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua ? NSColor(white:0.115,alpha:1) : NSColor(white:0.9,alpha:1) })
+// Annotation colors are fixed values rather than dynamic system colors, so an exported image does not depend on the appearance it was made in.
+let markRed = Color(red:1,green:0.231,blue:0.188)
 let swatches: [(String, Color)] = [
- ("Pink", markPink), ("Red", Color(red:0.95,green:0.2,blue:0.18)), ("Orange", Color(red:1,green:0.54,blue:0.12)),
- ("Yellow", Color(red:1,green:0.8,blue:0)), ("Green", Color(red:0.16,green:0.75,blue:0.35)),
- ("Blue", Color(red:0.04,green:0.52,blue:1)), ("Violet", Color(red:0.357,green:0.18,blue:1)),
- ("Black", Color(red:0.05,green:0.05,blue:0.07)), ("White", Color.white)
+ ("Red", markRed), ("Orange", Color(red:1,green:0.584,blue:0)), ("Yellow", Color(red:1,green:0.8,blue:0)),
+ ("Green", Color(red:0.204,green:0.78,blue:0.349)), ("Blue", Color(red:0,green:0.478,blue:1)),
+ ("Purple", Color(red:0.686,green:0.322,blue:0.871)), ("Pink", Color(red:1,green:0.176,blue:0.333)),
+ ("Black", Color(red:0.11,green:0.11,blue:0.118)), ("White", Color.white)
 ]
 let tools: [(icon: String, title: String, key: String, hint: String)] = [
  ("cursorarrow","Select","v","Click a mark to select it, drag to move it"),
@@ -374,142 +483,112 @@ let tools: [(icon: String, title: String, key: String, hint: String)] = [
  ("line.diagonal","Line","l","Drag to draw a straight line"),
  ("rectangle.fill","Fill","f","Drag to cover an area with color"),
  ("highlighter","Highlight","h","Drag over what you want to stand out"),
- ("number.circle","Counter","n","Click to place the next number and type its note. Click a number or its note to edit or delete it"),
+ ("number.circle","Counter","n","Click to place the next number and type its note. Drag a number to move it; click it or its note to edit or delete it"),
  ("pencil","Draw","d","Drag to draw freehand"),
  ("textformat","Text","t","Click where the text should start, then type. Click text with Select to change it"),
  ("drop.halffull","Redact","x","Drag to black out an area for good")
 ]
+// A tool's identifier is also its symbol, except Draw: a pencil reads as the highlighter at this size, so it shows the freehand squiggle Preview uses for Sketch.
+func toolSymbol(_ tool: String) -> String { tool == "pencil" ? "scribble" : tool }
 
-struct QuietButtonStyle: ButtonStyle {
- var dark = false
- @Environment(\.isEnabled) private var enabled
- func makeBody(configuration: Configuration) -> some View {
-  configuration.label.font(.system(size:12,weight:.medium)).lineLimit(1)
-   .padding(.horizontal,11).frame(height:28)
-   .foregroundStyle(dark ? Color.white : ink)
-   .background(dark ? Color.white.opacity(configuration.isPressed ? 0.26 : 0.13) : (configuration.isPressed ? surface : Color.white))
-   .clipShape(RoundedRectangle(cornerRadius:7))
-   .overlay(RoundedRectangle(cornerRadius:7).stroke(dark ? Color.white.opacity(0.18) : rule,lineWidth:1))
-   .opacity(enabled ? 1 : 0.4)
- }
-}
-struct SignalButtonStyle: ButtonStyle {
- @Environment(\.isEnabled) private var enabled
- func makeBody(configuration: Configuration) -> some View {
-  configuration.label.font(.system(size:12,weight:.semibold)).lineLimit(1)
-   .padding(.horizontal,13).frame(height:28)
-   .foregroundStyle(Color.white).background(accentFill)
-   .clipShape(RoundedRectangle(cornerRadius:7))
-   .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.8 : 1)
- }
-}
-struct Keycap: View {
+// Shortcuts are written the way menus show them: plain glyphs in a quiet color.
+struct Shortcut: View {
  var text: String
- var onColor = false
+ var body: some View { Text(text).monospacedDigit().foregroundStyle(.tertiary).lineLimit(1).fixedSize() }
+}
+// The standard empty state: a large symbol, a title, a line of explanation, then whatever actions make sense.
+struct Placeholder<Actions: View>: View {
+ var symbol: String
+ var title: String
+ var message: String
+ @ViewBuilder var actions: Actions
  var body: some View {
-  Text(text).font(.system(size:10,weight:.semibold)).monospacedDigit().lineLimit(1).fixedSize()
-   .padding(.horizontal,6).frame(height:18)
-   .foregroundStyle(onColor ? Color.white : muted)
-   .background(onColor ? Color.white.opacity(0.22) : surface)
-   .clipShape(RoundedRectangle(cornerRadius:5))
-   .overlay(RoundedRectangle(cornerRadius:5).stroke(onColor ? Color.clear : rule,lineWidth:1))
+  VStack(spacing:0) {
+   Image(systemName:symbol).font(.system(size:48,weight:.light)).foregroundStyle(.tertiary).padding(.bottom,12).accessibilityHidden(true)
+   Text(title).font(.title2.weight(.semibold))
+   Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top,4)
+   actions
+  }.padding(40).frame(maxWidth:.infinity,maxHeight:.infinity)
  }
 }
-struct Segmented<T: Hashable>: View {
- var options: [(String, T)]
- @Binding var selection: T
+// The annotation colors, shared by the inspector and by quick markup.
+struct SwatchGrid: View {
+ @ObservedObject var s: Studio
+ var custom = true
  var body: some View {
-  HStack(spacing:2) {
-   ForEach(options.indices,id:\.self) { i in
-    let on = options[i].1 == selection
-    Button { selection = options[i].1 } label: {
-     Text(options[i].0).font(.system(size:11,weight:on ? .semibold : .regular)).lineLimit(1)
-      .frame(maxWidth:.infinity).frame(height:22)
-      .foregroundStyle(on ? Color.white : muted)
-      .background(on ? ink : Color.clear)
-      .clipShape(RoundedRectangle(cornerRadius:5)).contentShape(Rectangle())
-    }.buttonStyle(.plain).accessibilityAddTraits(on ? .isSelected : [])
+  LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:4),count:5),spacing:6) {
+   ForEach(swatches.indices,id:\.self) { i in
+    let on = s.color == swatches[i].1
+    Button { s.color = swatches[i].1 } label: {
+     Circle().fill(swatches[i].1).frame(width:20,height:20).overlay(Circle().strokeBorder(Color.primary.opacity(0.3),lineWidth:0.5))
+      .padding(4).overlay(Circle().strokeBorder(Color.primary.opacity(on ? 0.8 : 0),lineWidth:2)).contentShape(Circle())
+    }.buttonStyle(.plain).help(swatches[i].0).accessibilityLabel(swatches[i].0).accessibilityAddTraits(on ? .isSelected : [])
    }
-  }.padding(2).background(surface).clipShape(RoundedRectangle(cornerRadius:7)).overlay(RoundedRectangle(cornerRadius:7).stroke(rule,lineWidth:1))
+   if custom { ColorPicker("Custom Color",selection:$s.color,supportsOpacity:false).labelsHidden().help("Custom Color") }
+  }
  }
 }
-// A fine static noise tile, generated once and laid over the stage so the gradient does not band.
-let grain: NSImage = {
- let side = 160
- let rep = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:side,pixelsHigh:side,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
- if let data = rep.bitmapData { for i in 0..<(side*side) { let v = UInt8.random(in:0...255); let a = UInt8.random(in:0...38); let lit = UInt8(Int(v)*Int(a)/255); data[i*4] = lit; data[i*4+1] = lit; data[i*4+2] = lit; data[i*4+3] = a } }
- let image = NSImage(size:NSSize(width:side/2,height:side/2)); image.addRepresentation(rep); return image
-}()
-// The stage: near white, with a barely-there wash of the accent hue and a little grain.
-struct StageBackdrop: View {
+
+// MARK: Sidebar: every capture from this session, with All Captures above them.
+struct SidebarView: View {
+ @ObservedObject var s: Studio
+ @State private var renaming: UUID?
+ @FocusState private var nameFocused: Bool
  var body: some View {
-  Canvas { context, size in
-   let full = Path(CGRect(origin:.zero,size:size))
-   let reach = max(size.width,size.height)*1.15
-   context.fill(full,with:.color(stageLight))
-   context.fill(full,with:.radialGradient(Gradient(colors:[violet.opacity(0.11),violet.opacity(0.04),violet.opacity(0)]),center:CGPoint(x:size.width*0.1,y:0),startRadius:0,endRadius:reach))
+  List(selection:Binding<String?>(get:{ s.section == "History" ? "all" : s.selected?.uuidString },set:{ pick in
+   if pick == "all" { s.finishNote(); s.section = "History" } else if let id = pick.flatMap({ UUID(uuidString:$0) }) { s.select(id) }
+  })) {
+   Label("All Captures",systemImage:"square.grid.2x2").badge(s.shots.count).tag("all")
+   Section("This Session") {
+    if s.shots.isEmpty { Text("No captures yet").foregroundStyle(.secondary) }
+    ForEach(s.shots) { row($0).tag($0.id.uuidString) }
+   }
   }
-  .overlay(Image(nsImage:grain).resizable(resizingMode:.tile).opacity(0.3).blendMode(.multiply))
-  .accessibilityHidden(true)
+  .listStyle(.sidebar)
+  .onChange(of:nameFocused) { if !$0 { renaming = nil } }
+  .safeAreaInset(edge:.bottom,spacing:0) {
+   HStack {
+    Button { s.settings = true } label: { Label("Settings",systemImage:"gearshape") }.buttonStyle(.borderless).help("Settings (⌘,)")
+    Spacer()
+   }.padding(.horizontal,14).padding(.vertical,10)
+  }
+ }
+ func row(_ shot: Shot) -> some View {
+  HStack(spacing:8) {
+   Image(nsImage:shot.image).resizable().interpolation(.high).aspectRatio(contentMode:.fit).frame(width:40,height:28).background(Color.primary.opacity(0.06))
+    .clipShape(RoundedRectangle(cornerRadius:4,style:.continuous)).overlay(RoundedRectangle(cornerRadius:4,style:.continuous).strokeBorder(Color.primary.opacity(0.14),lineWidth:0.5))
+   VStack(alignment:.leading,spacing:1) {
+    if renaming == shot.id { TextField("Name",text:s.nameBinding(shot.id)).textFieldStyle(.plain).focused($nameFocused).onSubmit { renaming = nil }.onExitCommand { renaming = nil } }
+    else { Text(shot.name.isEmpty ? "Untitled" : shot.name).lineLimit(1) }
+    Text(shot.date,style:.time).font(.caption).foregroundStyle(.secondary)
+   }
+   Spacer(minLength:0)
+   if shot.savedURL == nil { Circle().fill(Color.orange).frame(width:6,height:6).help("Not saved yet").accessibilityLabel("Not saved") }
+  }.padding(.vertical,2)
+  .contextMenu {
+   Button("Rename") { renaming = shot.id; DispatchQueue.main.async { nameFocused = true } }
+   Button("Delete",role:.destructive) { s.remove(shot.id) }
+  }
  }
 }
 
 struct ContentView: View {
  @StateObject var s=Studio.shared
- @State var dragStart: CGPoint?
- @State var drawing: [CGPoint] = []
- @State var draft: Mark?
- @State var moveOriginal: Mark?
- @State var editingNote: UUID?
- @State var pressedNote: UUID?
- @State var noteDraft = ""
- @FocusState var noteFocused: Bool
- func editsInline(_ mark: Mark) -> Bool { mark.tool == "number.circle" || mark.tool == "textformat" }
- func beginNote(_ mark: Mark) { s.selectedMark = mark.id; editingNote = mark.id; noteDraft = mark.tool == "textformat" ? mark.text : mark.note; DispatchQueue.main.async { noteFocused = true } }
- func deleteNote() { guard let id = editingNote else { return }; editingNote = nil; noteFocused = false; s.selectedMark = id; s.deleteMark() }
- func finishNote(save: Bool = true) {
-  guard let id = editingNote else { return }
-  editingNote = nil; noteFocused = false
-  guard let i = s.marks.firstIndex(where:{$0.id == id}) else { return }
-  let typed = noteDraft.trimmingCharacters(in:.whitespaces)
-  if s.marks[i].tool == "textformat" {
-   // Text that ends up empty is removed, so cancelled or cleared text leaves nothing invisible behind.
-   let final = save ? typed : s.marks[i].text
-   if final.isEmpty { s.selectedMark = id; s.deleteMark() }
-   else if final != s.marks[i].text { var next = s.marks; next[i].text = final; s.commit(next) }
-  } else if save, s.marks[i].note != typed { var next = s.marks; next[i].note = typed; s.commit(next) }
- }
- // While you type, the canvas previews the text or note live.
- var noteBeingEdited: Mark? {
-  guard var m = s.marks.first(where:{$0.id == editingNote}) else { return nil }
-  let typed = noteDraft.trimmingCharacters(in:.whitespaces)
-  if m.tool == "textformat" { m.text = typed } else { m.note = typed }
-  return m
- }
  var body: some View {
-  HStack(spacing:0) {
-   sidebar
-   Rectangle().fill(rule).frame(width:1)
-   VStack(spacing:0) {
-    topBar
-    Rectangle().fill(rule).frame(height:1)
-    if s.section == "History" { history } else { workspace }
-    Rectangle().fill(rule).frame(height:1)
-    statusBar
-   }
-  }
-  .frame(minWidth:1080,minHeight:720).background(Color.white).foregroundStyle(ink).preferredColorScheme(.light)
-  .tint(violet).buttonStyle(QuietButtonStyle())
-  .sheet(isPresented:$s.settings) { settings.foregroundStyle(ink).preferredColorScheme(.light).tint(violet).buttonStyle(QuietButtonStyle()) }
+  Group { if s.section == "History" { history } else { workspace } }
+  .frame(minWidth:600,minHeight:420)
+  .sheet(isPresented:$s.settings) { settings }
   .onAppear { s.installKeyboard(); if CommandLine.arguments.contains("--demo") {
    let demo = NSImage(size:NSSize(width:1000,height:620));demo.lockFocus();NSColor(calibratedRed:0.95,green:0.96,blue:0.99,alpha:1).setFill();NSRect(x:0,y:0,width:1000,height:620).fill()
    ("A clearer way to share an idea." as NSString).draw(at:NSPoint(x:90,y:430),withAttributes:[.font:NSFont.systemFont(ofSize:38,weight:.bold),.foregroundColor:NSColor.darkGray])
    ("Capture. Mark it up. Make your point." as NSString).draw(at:NSPoint(x:90,y:370),withAttributes:[.font:NSFont.systemFont(ofSize:22),.foregroundColor:NSColor.gray])
    NSColor.white.setFill();NSBezierPath(roundedRect:NSRect(x:90,y:90,width:820,height:220),xRadius:18,yRadius:18).fill();demo.unlockFocus();s.add(demo,name:"Example capture")
-   s.commit([Mark(tool:"rectangle",start:CGPoint(x:0.07,y:0.23),end:CGPoint(x:0.84,y:0.39),tint:.systemPurple,width:4),Mark(tool:"arrow.up.right",start:CGPoint(x:0.5,y:0.72),end:CGPoint(x:0.35,y:0.43),tint:.systemRed,width:5),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.62),end:CGPoint(x:0.14,y:0.62),text:"1",tint:NSColor(markPink),note:"Note goes here"),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.74),end:CGPoint(x:0.14,y:0.74),text:"2",tint:NSColor(markPink)),Mark(tool:"pencil",start:CGPoint(x:0.62,y:0.6),end:CGPoint(x:0.62,y:0.6),points:[CGPoint(x:0.62,y:0.6),CGPoint(x:0.7,y:0.56),CGPoint(x:0.78,y:0.6),CGPoint(x:0.8,y:0.7),CGPoint(x:0.74,y:0.78),CGPoint(x:0.64,y:0.78),CGPoint(x:0.59,y:0.7),CGPoint(x:0.63,y:0.61)],tint:NSColor(markPink),width:4)])
+   let red = NSColor(markRed), blue = NSColor(swatches[4].1)
+   s.commit([Mark(tool:"rectangle",start:CGPoint(x:0.07,y:0.23),end:CGPoint(x:0.84,y:0.39),tint:blue,width:4),Mark(tool:"arrow.up.right",start:CGPoint(x:0.5,y:0.72),end:CGPoint(x:0.35,y:0.43),tint:red,width:5),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.62),end:CGPoint(x:0.14,y:0.62),text:"1",tint:red,note:"Note goes here"),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.74),end:CGPoint(x:0.14,y:0.74),text:"2",tint:red),Mark(tool:"pencil",start:CGPoint(x:0.62,y:0.6),end:CGPoint(x:0.62,y:0.6),points:[CGPoint(x:0.62,y:0.6),CGPoint(x:0.7,y:0.56),CGPoint(x:0.78,y:0.6),CGPoint(x:0.8,y:0.7),CGPoint(x:0.74,y:0.78),CGPoint(x:0.64,y:0.78),CGPoint(x:0.59,y:0.7),CGPoint(x:0.63,y:0.61)],tint:red,width:4)])
+   if CommandLine.arguments.contains("--markup"), let id = s.selected { s.showMarkup(id,screen:nil,autoCopy:false,restore:nil) }
+   if CommandLine.arguments.contains("--thumbnail"), let shot = s.shots.first { s.showPreview(shot,screen:nil,copied:true) }
   }; if CommandLine.arguments.contains("--history") { s.section = "History" }; if CommandLine.arguments.contains("--settings") { s.settings = true }; if CommandLine.arguments.contains("--self-test") { selfTest() }; screenshotIfNeeded() }
   .onChange(of:s.settings) { if !$0 { s.recording = nil } }
-  .onChange(of:s.selected) { _ in editingNote = nil }
   .background(Group {
    Button(""){s.open()}.keyboardShortcut("o")
    Button(""){s.paste()}.keyboardShortcut("v")
@@ -520,145 +599,216 @@ struct ContentView: View {
   }.hidden())
  }
 
- // MARK: Sidebar: capture first, then everything taken this session.
- var sidebar: some View {
-  VStack(alignment:.leading,spacing:0) {
-   HStack(spacing:9) {
-    ZStack { RoundedRectangle(cornerRadius:8).fill(accentTint).frame(width:28,height:28).overlay(RoundedRectangle(cornerRadius:8).stroke(rule,lineWidth:1)); Image(systemName:"viewfinder").font(.system(size:15,weight:.bold)).foregroundStyle(violet) }.accessibilityHidden(true)
-    Text("Snapline").font(display(17,.heavy)).lineLimit(1).fixedSize()
-    Text("beta").font(.system(size:10,weight:.medium)).foregroundStyle(muted)
-   }.padding(.bottom,18)
-   captureButton("Area","Capture area","rectangle.dashed",primary:true)
-   captureButton("Window","Capture window","macwindow")
-   captureButton("Fullscreen","Capture screen","display")
-   HStack {
-    Text("This session").font(.system(size:12,weight:.semibold))
-    Text("\(s.shots.count)").font(.system(size:11)).monospacedDigit().foregroundStyle(muted)
-    Spacer()
-    Button { s.section = s.section == "History" ? "Workspace" : "History" } label: {
-     Image(systemName:"square.grid.2x2").font(.system(size:12,weight:.medium)).frame(width:26,height:24)
-      .foregroundStyle(s.section == "History" ? Color.white : muted)
-      .background(s.section == "History" ? ink : Color.clear).clipShape(RoundedRectangle(cornerRadius:6)).contentShape(Rectangle())
-    }.buttonStyle(.plain).help("Browse, search and rename all captures").accessibilityLabel("Browse all captures")
-   }.padding(.top,18).padding(.bottom,6)
-   if s.shots.isEmpty {
-    Text("Captures appear here and stay until you quit.").font(.system(size:11)).foregroundStyle(muted).lineSpacing(3).fixedSize(horizontal:false,vertical:true).padding(.top,2)
-    Spacer(minLength:8)
-   } else {
-    ScrollView { LazyVStack(spacing:2) { ForEach(s.shots) { sessionRow($0) } } }
-   }
-   Button { s.settings = true } label: {
-    HStack(spacing:8) { Image(systemName:"gearshape").frame(width:18); Text("Settings"); Spacer(); Keycap(text:"⌘,") }
-     .font(.system(size:12,weight:.medium)).padding(.horizontal,8).frame(height:32).contentShape(Rectangle())
-   }.buttonStyle(.plain).padding(.top,8)
-  }.padding(.horizontal,14).padding(.top,46).padding(.bottom,10).frame(width:252).background(surface)
- }
- func captureButton(_ mode:String,_ title:String,_ icon:String,primary:Bool=false)->some View {
-  Button { s.capture(mode) } label: {
-   HStack(spacing:9) {
-    Image(systemName:icon).font(.system(size:13,weight:.semibold)).frame(width:18)
-    Text(title).font(.system(size:13,weight:primary ? .semibold : .medium)).lineLimit(1)
-    Spacer(minLength:4)
-    Keycap(text:s.shortcuts[mode]?.label ?? "",onColor:primary)
-   }
-   .padding(.horizontal,11).frame(height:primary ? 40 : 34)
-   .foregroundStyle(primary ? Color.white : ink)
-   .background(primary ? AnyShapeStyle(accentFill) : AnyShapeStyle(Color.white))
-   .clipShape(RoundedRectangle(cornerRadius:9))
-   .overlay(RoundedRectangle(cornerRadius:9).stroke(primary ? Color.clear : rule,lineWidth:1))
-   .contentShape(Rectangle())
-  }.buttonStyle(.plain).disabled(s.capturing).padding(.bottom,6)
- }
- func sessionRow(_ shot: Shot) -> some View {
-  let on = shot.id == s.selected && s.section == "Workspace"
-  return Button { s.select(shot.id) } label: {
-   HStack(spacing:9) {
-    Image(nsImage:shot.image).resizable().aspectRatio(contentMode:.fit).frame(width:44,height:30).background(tile)
-     .clipShape(RoundedRectangle(cornerRadius:5))
-     .overlay(RoundedRectangle(cornerRadius:5).stroke(on ? violet : rule,lineWidth:on ? 2 : 1))
-    VStack(alignment:.leading,spacing:1) {
-     Text(shot.name).font(.system(size:12,weight:on ? .semibold : .regular)).lineLimit(1)
-     Text(shot.date,style:.time).font(.system(size:10)).foregroundStyle(muted)
-    }
-    Spacer(minLength:0)
-    if shot.savedURL == nil { Circle().fill(amber).frame(width:6,height:6).help("Not saved yet").accessibilityLabel("Not saved") }
-   }.padding(6).background(on ? Color.white : Color.clear).clipShape(RoundedRectangle(cornerRadius:8)).contentShape(Rectangle())
-  }.buttonStyle(.plain).contextMenu { Button("Delete capture",role:.destructive){ s.remove(shot.id) } }
- }
- func nameBinding(_ id: UUID) -> Binding<String> {
-  Binding(get:{ s.shots.first(where:{$0.id == id})?.name ?? "" },set:{ name in if let i = s.shots.firstIndex(where:{$0.id == id}) { s.shots[i].name = name } })
- }
-
- // MARK: Top bar: what you are looking at, and how to get it out.
- var topBar: some View {
-  HStack(spacing:8) {
-   if s.section == "History" {
-    Text("All captures").font(display(15))
-    Text("Kept in memory until you quit. Save a PNG to keep one.").font(.system(size:12)).foregroundStyle(muted).lineLimit(1).padding(.leading,6)
-   } else if let shot = s.shots.first(where:{$0.id == s.selected}) {
-    TextField("Capture name",text:nameBinding(shot.id)).textFieldStyle(.plain).font(display(15)).frame(width:230).help("Click to rename")
-    Text("\(Int(shot.image.size.width)) × \(Int(shot.image.size.height)) px" + ({ let c = s.canvasSize(); return c == shot.image.size ? "" : ", \(Int(c.width)) × \(Int(c.height)) with notes" })()).font(.system(size:12)).monospacedDigit().foregroundStyle(muted).lineLimit(1).fixedSize()
-    HStack(spacing:5) { Circle().fill(shot.savedURL == nil ? amber : mint).frame(width:6,height:6); Text(shot.savedURL == nil ? "Not saved" : "Saved") }
-     .font(.system(size:12)).foregroundStyle(muted).fixedSize().padding(.leading,6)
-     .help(shot.savedURL == nil ? "Kept in memory only. Save a PNG to keep it after you quit." : "Saved. Save again to include later edits.")
-   } else {
-    Text("No capture open").font(display(15)).foregroundStyle(muted)
-   }
-   Spacer(minLength:12)
-   Button { s.open() } label: { Label("Open image",systemImage:"photo.badge.plus") }.help("Open an image file (⌘O)")
-   if s.section != "History" {
-    Button { s.copy() } label: { Label("Copy",systemImage:"doc.on.doc") }.disabled(s.image == nil).help("Copy with annotations")
-    Button { s.save() } label: { Label("Save PNG",systemImage:"square.and.arrow.down") }.buttonStyle(SignalButtonStyle()).disabled(s.image == nil).help("Save a PNG at original resolution (⌘S)")
-   }
-  }.padding(.horizontal,16).padding(.top,30).padding(.bottom,10).background(Color.white)
- }
-
- // MARK: Workspace
+ // MARK: Workspace: the capture on its stage, the tool bar floating over it, the inspector beside it.
  var workspace: some View {
   HStack(spacing:0) {
-   stageView.frame(maxWidth:.infinity,maxHeight:.infinity)
-   Rectangle().fill(rule).frame(width:1)
-   inspector.frame(width:236).background(Color.white)
+   VStack(spacing:0) { stageView.frame(maxWidth:.infinity,maxHeight:.infinity); Divider(); statusBar }
+   if s.inspector { Divider(); inspector.frame(width:250).background(windowBackground) }
   }
  }
  var stageView: some View {
   ZStack {
-   StageBackdrop()
-   if let image=s.image {
-    let live = draft ?? noteBeingEdited
+   stageColor
+   if s.image != nil { MarkupCanvas(s:s).padding(.horizontal,36).padding(.top,32).padding(.bottom,84) } else { emptyStage }
+  }
+  .overlay(alignment:.bottom) { if s.image != nil { ToolDock(s:s).padding(.bottom,18) } }
+  .clipped()
+  .onDrop(of:[.fileURL],isTargeted:nil){providers in guard let p=providers.first else{return false};_ = p.loadObject(ofClass:URL.self){url,_ in if let url {Task{@MainActor in s.load(url)}}};return true}
+ }
+ var emptyStage: some View {
+  Placeholder(symbol:"camera.viewfinder",title:"No Capture",message:"Capture part of your screen, paste an image,\nor drop a file here.") {
+   HStack(spacing:10) {
+    Button("Capture Area") { s.capture("Area") }.buttonStyle(.borderedProminent).disabled(s.capturing)
+    Button("Open Image…") { s.open() }
+   }.controlSize(.large).padding(.top,18)
+   HStack(spacing:20) {
+    ForEach([("Area","Area"),("Window","Window"),("Screen","Fullscreen")],id:\.1) { title, mode in HStack(spacing:6) { Text(title).foregroundStyle(.secondary); Shortcut(text:s.shortcuts[mode]?.label ?? "") } }
+   }.font(.callout).padding(.top,22)
+  }
+ }
+ var statusBar: some View {
+  HStack(spacing:12) {
+   Text(s.status).lineLimit(1).layoutPriority(1)
+   Spacer(minLength:12)
+   if s.image != nil, let t = tools.first(where:{$0.icon == s.tool}) { Text("\(t.title) (\(t.key.uppercased())): \(t.hint.prefix(1).lowercased() + t.hint.dropFirst())").lineLimit(1).truncationMode(.tail) }
+  }.font(.system(size:11)).foregroundStyle(.secondary).padding(.horizontal,12).frame(height:24).background(windowBackground)
+ }
+
+ // MARK: Inspector
+ func group<V: View>(_ title:String,@ViewBuilder _ content:()->V)->some View {
+  VStack(alignment:.leading,spacing:8) { Text(title).font(.system(size:11,weight:.semibold)).foregroundStyle(.secondary); content() }
+ }
+ var inspector: some View {
+  ScrollView {
+   VStack(alignment:.leading,spacing:14) {
+    group("Color") { SwatchGrid(s:s) }
+    group("Line Width") {
+     HStack(spacing:8) {
+      Slider(value:Binding(get:{ s.lineWidth },set:{ s.lineWidth = $0.rounded() }),in:2...18).controlSize(.small).accessibilityLabel("Line Width")
+      Text("\(Int(s.lineWidth)) pt").font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).frame(width:32,alignment:.trailing)
+     }
+    }
+    Divider()
+    group("Selection") {
+     Button(role:.destructive) { s.deleteMark() } label: { Label("Delete Mark",systemImage:"trash").frame(maxWidth:.infinity) }.disabled(s.selectedMark == nil).help("Delete the selected mark (⌫)")
+     Text(s.tool == "drop.halffull" ? "Redaction is burned into the copied and saved image. It cannot be recovered from the file." : s.selectedMark == nil ? "To change a mark, choose Select and click it." : "Drag the mark to move it. Color and width changes apply right away.")
+      .font(.system(size:11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+    }
+    Divider()
+    group("Timer") {
+     Picker("Capture Mode",selection:$s.settingsMode) { Text("Area").tag("Area"); Text("Window").tag("Window"); Text("Screen").tag("Fullscreen") }.pickerStyle(.segmented).labelsHidden()
+     HStack { Text("Delay"); Spacer(); Picker("Delay",selection:modeBinding(\.delay)) { Text("None").tag(0); Text("3 Seconds").tag(3); Text("5 Seconds").tag(5); Text("10 Seconds").tag(10) }.labelsHidden().fixedSize() }
+    }
+    Divider()
+    group("Image") {
+     Button { s.ocr() } label: { Label("Copy Text",systemImage:"text.viewfinder").frame(maxWidth:.infinity) }.help("Recognize the text in this capture and copy it")
+     Button { s.pin() } label: { Label("Pin Above Windows",systemImage:"pin").frame(maxWidth:.infinity) }.help("Keep this capture floating above other windows")
+    }.disabled(s.image == nil)
+    if let url = s.savedURL {
+     Divider()
+     group("Saved") {
+      Text(url.path).font(.system(size:11)).textSelection(.enabled).lineLimit(3).help(url.path)
+      Button { s.revealSavedImage() } label: { Text("Show in Finder").frame(maxWidth:.infinity) }
+      Text("Save again to include later edits.").font(.system(size:11)).foregroundStyle(.secondary)
+     }
+    }
+   }.padding(14)
+  }
+ }
+
+ // MARK: All Captures
+ var history: some View {
+  let shown = s.shots.filter { s.search.isEmpty || $0.name.localizedCaseInsensitiveContains(s.search) }
+  return Group {
+   if s.shots.isEmpty {
+    Placeholder(symbol:"photo.on.rectangle.angled",title:"No Captures",message:"Take a capture or open an image, and it shows up here.") {
+     Button("Capture Area") { s.capture("Area") }.buttonStyle(.borderedProminent).controlSize(.large).disabled(s.capturing).padding(.top,18)
+    }
+   } else if shown.isEmpty {
+    Placeholder(symbol:"magnifyingglass",title:"No Results for “\(s.search)”",message:"Search looks at capture names.") { EmptyView() }
+   } else {
+    ScrollView {
+     LazyVGrid(columns:[GridItem(.adaptive(minimum:200),spacing:20)],spacing:24) { ForEach(shown) { historyCard($0) } }.padding(24)
+     Text("Captures are kept until you quit Snapline. Save one to keep it.").font(.system(size:11)).foregroundStyle(.secondary).padding(.bottom,20)
+    }
+   }
+  }.frame(maxWidth:.infinity,maxHeight:.infinity).background(fieldBackground)
+ }
+ func historyCard(_ shot: Shot) -> some View {
+  let on = shot.id == s.selected
+  return VStack(alignment:.leading,spacing:8) {
+   Button { s.select(shot.id) } label: {
+    Image(nsImage:shot.image).resizable().interpolation(.high).aspectRatio(contentMode:.fit).shadow(color:.black.opacity(0.18),radius:3,y:1).padding(12).frame(height:150).frame(maxWidth:.infinity)
+     .background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:10,style:.continuous))
+     .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(on ? Color.accentColor : Color.clear,lineWidth:3)).contentShape(Rectangle())
+   }.buttonStyle(.plain).help("Open in the editor")
+   VStack(alignment:.leading,spacing:2) {
+    TextField("Name",text:s.nameBinding(shot.id)).textFieldStyle(.plain).font(.system(size:13,weight:.medium)).help("Click to rename")
+    (Text(shot.date,style:.time) + Text(verbatim:"  ·  \(Int(shot.image.size.width)) × \(Int(shot.image.size.height))" + (shot.savedURL == nil ? "  ·  Not saved" : ""))).font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+   }.padding(.horizontal,4)
+  }.contextMenu { Button("Delete",role:.destructive){ s.remove(shot.id) } }
+ }
+
+ // MARK: Settings: a grouped form, the way System Settings lays its panes out.
+ func footnote(_ text:String)->some View { Text(text).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth:.infinity,alignment:.leading) }
+ var settings: some View {
+  VStack(spacing:0) {
+   Form {
+    Section {
+     Picker("Capture Mode",selection:$s.settingsMode) { Text("Area").tag("Area"); Text("Window").tag("Window"); Text("Screen").tag("Fullscreen") }.pickerStyle(.segmented).labelsHidden()
+     Picker("After Capture",selection:modeBinding(\.destination)) { Text("Quick Markup").tag("Markup");Text("Show Thumbnail").tag("Thumbnail");Text("Open Editor").tag("Editor");Text("Keep Working").tag("Quiet") }
+     Picker("Timer",selection:modeBinding(\.delay)) { Text("None").tag(0);Text("3 Seconds").tag(3);Text("5 Seconds").tag(5);Text("10 Seconds").tag(10) }
+     Toggle("Copy to Clipboard",isOn:modeBinding(\.copyAutomatically))
+     Toggle("Show Pointer",isOn:modeBinding(\.includeCursor))
+     if s.settingsMode == "Window" { Toggle("Include Window Shadow",isOn:modeBinding(\.windowShadow)) }
+    } header: { Text("Capture") } footer: {
+     footnote((s.settingsMode == "Area" ? "Drag to select an area. Escape cancels without changing the clipboard." : s.settingsMode == "Window" ? "Click a window to capture it. Escape cancels." : "Captures the main display after the timer.") + " The original is copied; copy again in the editor to include annotations.")
+    }
+    Section {
+     Picker("Position",selection:$s.workflow.corner) { ForEach(["Bottom right","Bottom left","Top right","Top left"],id:\.self) { Text($0.capitalized).tag($0) } }
+     Picker("Dismiss After",selection:$s.workflow.duration) { Text("4 Seconds").tag(4);Text("8 Seconds").tag(8);Text("15 Seconds").tag(15);Text("Never").tag(0) }
+     Picker("Size",selection:$s.workflow.thumbnailWidth) { Text("Small").tag(220);Text("Medium").tag(280);Text("Large").tag(360) }
+     Toggle("Play Sound",isOn:$s.workflow.sound)
+    } header: { Text("Floating Thumbnail") } footer: { footnote("Applies to every capture mode.") }
+    Section {
+     ForEach(["Area","Window","Fullscreen"],id:\.self) { action in
+      let title = action == "Fullscreen" ? "Screen" : action, on = s.recording == action
+      LabeledContent("Capture \(title)") {
+       Button { s.recording = action; s.shortcutMessage = "Press a combination for Capture \(title). Escape cancels." } label: { Text(on ? "Type Shortcut" : s.shortcuts[action]?.label ?? "Record Shortcut").monospacedDigit().frame(minWidth:96) }
+        .overlay(RoundedRectangle(cornerRadius:6,style:.continuous).strokeBorder(Color.accentColor,lineWidth:on ? 2 : 0))
+      }
+     }
+    } header: { Text("Shortcuts") } footer: { footnote("These work in every app, even when Snapline is in the background. " + s.shortcutMessage) }
+    Section("In the Editor") {
+     ForEach([("Open Image","⌘O"),("Paste Image","⌘V"),("Save","⌘S"),("Undo","⌘Z"),("Redo","⇧⌘Z"),("Settings","⌘,")],id:\.0) { label, key in LabeledContent(label) { Shortcut(text:key) } }
+    }
+    Section {
+     Button("Reset Capture Settings") { s.workflow = CaptureWorkflow() }
+     Button("Restore Default Shortcuts") { if s.updateShortcuts(CaptureShortcut.defaults) { s.recording = nil; s.shortcutMessage = "Default shortcuts restored." } }
+    }
+   }.formStyle(.grouped)
+   Divider()
+   HStack {
+    Button("Screen Recording Settings…") { NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!) }
+    Spacer()
+    Button("Done") { s.settings = false }.keyboardShortcut(.defaultAction)
+   }.padding(.horizontal,20).padding(.vertical,12)
+  }.frame(width:540,height:640)
+ }
+ func modeBinding<T>(_ key: WritableKeyPath<CapturePreferences,T>) -> Binding<T> { Binding(get:{(s.workflow.modes[s.settingsMode] ?? CapturePreferences())[keyPath:key]},set:{value in var prefs=s.workflow.modes[s.settingsMode] ?? CapturePreferences();prefs[keyPath:key]=value;s.workflow.modes[s.settingsMode]=prefs}) }
+}
+
+// The capture with its marks, and everything that draws, selects, moves and types on it. Used by the workspace stage and by quick markup.
+struct MarkupCanvas: View {
+ @ObservedObject var s: Studio
+ @State private var dragStart: CGPoint?
+ @State private var drawing: [CGPoint] = []
+ @State private var draft: Mark?
+ @State private var moveOriginal: Mark?
+ @State private var pressedNote: UUID?
+ @FocusState private var noteFocused: Bool
+ func editsInline(_ mark: Mark) -> Bool { mark.tool == "number.circle" || mark.tool == "textformat" }
+ func beginNote(_ mark: Mark) { s.selectedMark = mark.id; s.editingNote = mark.id; s.noteDraft = mark.tool == "textformat" ? mark.text : mark.note; DispatchQueue.main.async { noteFocused = true } }
+ var body: some View {
+  if let image=s.image {
+    let live = draft ?? s.noteBeingEdited
     let canvas = s.canvasSize(extra:live)
     GeometryReader { g in
     // The image occupies the top-left of the canvas; any notes column sits to its right.
     let iw = g.size.width*image.size.width/max(1,canvas.width), ih = g.size.height*image.size.height/max(1,canvas.height)
     Image(nsImage:s.output(extra:live) ?? image).resizable().frame(width:g.size.width,height:g.size.height)
-    .overlay(alignment:.topLeading) { if editingNote == nil, draft == nil, let mark = s.marks.first(where: {$0.id == s.selectedMark}), mark.tool != "number.circle" { Circle().fill(Color.white).frame(width:12,height:12).overlay(Circle().stroke(violet,lineWidth:3)).shadow(color:.black.opacity(0.3),radius:2).position(x:mark.start.x*iw,y:mark.start.y*ih) } }
-    .overlay(alignment:.topLeading) { if let mark = s.marks.first(where: {$0.id == s.selectedMark}), mark.tool == "number.circle" { let d = 32*iw/image.size.width+8; Circle().stroke(violet,lineWidth:2).frame(width:d,height:d).position(x:mark.start.x*iw,y:mark.start.y*ih) } }
-    .overlay(alignment:.topLeading) { if let mark = s.marks.first(where: {$0.id == editingNote}) {
+    .overlay(alignment:.topLeading) { if s.editingNote == nil, draft == nil, let mark = s.marks.first(where: {$0.id == s.selectedMark}), mark.tool != "number.circle" { Circle().fill(Color.white).frame(width:11,height:11).overlay(Circle().strokeBorder(Color.accentColor,lineWidth:2.5)).shadow(color:.black.opacity(0.3),radius:2,y:1).position(x:mark.start.x*iw,y:mark.start.y*ih) } }
+    .overlay(alignment:.topLeading) { if let mark = (draft?.id == s.selectedMark ? draft : nil) ?? s.marks.first(where: {$0.id == s.selectedMark}), mark.tool == "number.circle" { let d = 32*iw/image.size.width+8; Circle().stroke(Color.accentColor,lineWidth:2).frame(width:d,height:d).position(x:mark.start.x*iw,y:mark.start.y*ih) } }
+    .overlay(alignment:.topLeading) { if let mark = s.marks.first(where: {$0.id == s.editingNote}) {
      let scale = iw/image.size.width, isText = mark.tool == "textformat"
+     // A text field with the system's focus ring look, and the way to remove the mark right beside it.
      HStack(spacing:6) {
-      TextField(isText ? "Type your text" : "Note goes here",text:$noteDraft).textFieldStyle(.plain).font(.system(size:13)).foregroundStyle(ink).focused($noteFocused)
-       .onSubmit { finishNote() }.onExitCommand { finishNote(save:false) }
-       .padding(.horizontal,12).frame(width:230,height:30).background(Color.white).clipShape(Capsule())
-       .overlay(Capsule().stroke(violet,lineWidth:1.5))
-      Button { deleteNote() } label: {
-       Image(systemName:"trash").font(.system(size:12,weight:.semibold)).foregroundStyle(Color(red:0.82,green:0.16,blue:0.2)).frame(width:30,height:30)
-        .background(Color.white).clipShape(Circle()).overlay(Circle().stroke(rule,lineWidth:1)).contentShape(Circle())
+      TextField(isText ? "Text" : "Note",text:$s.noteDraft).textFieldStyle(.plain).font(.system(size:13)).focused($noteFocused)
+       .onSubmit { s.finishNote() }.onExitCommand { s.finishNote(save:false) }
+       .padding(.horizontal,9).frame(width:230,height:30).background(fieldBackground,in:RoundedRectangle(cornerRadius:8,style:.continuous))
+       .overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(Color.accentColor.opacity(0.7),lineWidth:2.5))
+      Button { s.deleteEditingNote() } label: {
+       Image(systemName:"trash").font(.system(size:12,weight:.medium)).foregroundStyle(Color.red).frame(width:30,height:30)
+        .background(fieldBackground,in:RoundedRectangle(cornerRadius:8,style:.continuous)).overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(hairline,lineWidth:0.5)).contentShape(Rectangle())
       }.buttonStyle(.plain).help(isText ? "Delete this text" : "Delete this number and its note").accessibilityLabel(isText ? "Delete this text" : "Delete this number and its note")
-     }.shadow(color:ink.opacity(0.18),radius:8,y:3)
+     }.shadow(color:.black.opacity(0.2),radius:8,y:3)
       .offset(x:min(isText ? mark.start.x*iw : mark.start.x*iw+16*scale+10,max(0,g.size.width-266)),y:isText ? mark.start.y*ih+30*scale+6 : mark.start.y*ih-15)
     } }
     .contentShape(Rectangle())
     .gesture(DragGesture(minimumDistance:0).onChanged { v in
-     if editingNote != nil { finishNote() }
+     if s.editingNote != nil { s.finishNote() }
      if pressedNote != nil { return }
      // A press on a note in the column (any tool), or on a number with the Counter tool, selects that note instead of drawing.
      let inColumn = v.startLocation.x > iw
-     if draft == nil, moveOriginal == nil, inColumn || s.tool == "number.circle",
-        let hit = s.numberedNote(at:CGPoint(x:v.startLocation.x/g.size.width*canvas.width,y:v.startLocation.y/g.size.height*canvas.height)) { pressedNote = hit; return }
+     if draft == nil, moveOriginal == nil, let hit = s.numberedNote(at:CGPoint(x:v.startLocation.x/g.size.width*canvas.width,y:v.startLocation.y/g.size.height*canvas.height)) {
+      // A note in the column opens for editing. A number on the capture can be dragged with Select or Counter; a click without a drag still opens its note.
+      if inColumn { pressedNote = hit; return }
+      if ["cursorarrow","number.circle"].contains(s.tool), let m = s.marks.first(where:{$0.id == hit}) { s.selectedMark = hit; moveOriginal = m }
+     }
      guard !inColumn, v.startLocation.y <= ih else { return }
      let a = CGPoint(x:min(1,max(0,v.startLocation.x/iw)),y:min(1,max(0,v.startLocation.y/ih)))
      let b = CGPoint(x:min(1,max(0,v.location.x/iw)),y:min(1,max(0,v.location.y/ih)))
-     if s.tool == "cursorarrow" {
+     if s.tool == "cursorarrow" || moveOriginal != nil {
       if moveOriginal == nil { if let m = s.marks.reversed().first(where: { m in var r = CGRect(x:min(m.start.x,m.end.x),y:min(m.start.y,m.end.y),width:abs(m.start.x-m.end.x),height:abs(m.start.y-m.end.y)); if m.tool == "textformat" { let t = (m.text as NSString).size(withAttributes:[.font:Studio.textFont(m)]); r = CGRect(x:m.start.x,y:m.start.y+(28-t.height)/image.size.height,width:t.width/image.size.width,height:t.height/image.size.height) }; return r.insetBy(dx:-0.025,dy:-0.025).contains(a) }) { s.selectedMark = m.id; moveOriginal = m } else { s.selectedMark = nil } }
       if var m = moveOriginal { let dx = b.x-a.x, dy = b.y-a.y; m.start.x += dx; m.start.y += dy; m.end.x += dx; m.end.y += dy; m.points = m.points.map { CGPoint(x:$0.x+dx,y:$0.y+dy) }; draft = m }
      } else {
@@ -666,7 +816,7 @@ struct ContentView: View {
       draft = Mark(tool:s.tool,start:a,end:b,text:s.tool == "number.circle" ? String(s.marks.filter {$0.tool == "number.circle"}.count+1) : "",points:drawing,tint:NSColor(s.color),width:s.lineWidth)
      }
     }.onEnded { v in
-     // Clicking the canvas takes the keyboard back from the name field, so tool keys and Delete work.
+     // Clicking the canvas takes the keyboard back from a text field or the sidebar, so tool keys and Delete work.
      if !noteFocused { NSApp.keyWindow?.makeFirstResponder(nil) }
      if let id = pressedNote { pressedNote = nil; draft = nil; drawing = []; moveOriginal = nil; if let m = s.marks.first(where:{$0.id == id}) { beginNote(m) }; return }
      if let d = draft { if let original = moveOriginal {
@@ -676,221 +826,119 @@ struct ContentView: View {
      } else { s.commit(s.marks + [d]); s.selectedMark = d.id; if editsInline(d) { beginNote(d) } } }
      draft = nil; drawing = []; moveOriginal = nil
     })
-   }.aspectRatio(canvas.width / max(1,canvas.height), contentMode: .fit).overlay(Rectangle().stroke(rule,lineWidth:1)).shadow(color:ink.opacity(0.16),radius:22,y:10).padding(.horizontal,32).padding(.top,28).padding(.bottom,88) } else { emptyStage }
-  }
-  .overlay(alignment:.bottom) { dock.padding(.bottom,18) }
-  .clipped()
-  .onDrop(of:[.fileURL],isTargeted:nil){providers in guard let p=providers.first else{return false};_ = p.loadObject(ofClass:URL.self){url,_ in if let url {Task{@MainActor in s.load(url)}}};return true}
- }
- // The empty stage is a selection marquee, because that is the first thing you do here.
- var emptyStage: some View {
-  GeometryReader { g in
-   let w = max(320,min(480,g.size.width-96)), h: CGFloat = 236
-   let x = (g.size.width-w)/2, y = max(40,(g.size.height-h)/2-34)
-   ZStack(alignment:.topLeading) {
-    Path { p in
-     for gx in [x,x+w] { p.move(to:CGPoint(x:gx,y:0)); p.addLine(to:CGPoint(x:gx,y:g.size.height)) }
-     for gy in [y,y+h] { p.move(to:CGPoint(x:0,y:gy)); p.addLine(to:CGPoint(x:g.size.width,y:gy)) }
-    }.stroke(rule,lineWidth:1).accessibilityHidden(true)
-    Rectangle().fill(Color.white.opacity(0.6)).overlay(Rectangle().stroke(accentTint,lineWidth:1.5)).frame(width:w,height:h).offset(x:x,y:y).accessibilityHidden(true)
-    ForEach(0..<4,id:\.self) { i in Rectangle().fill(Color.white).frame(width:8,height:8).overlay(Rectangle().stroke(violet,lineWidth:1.5)).position(x:i % 2 == 0 ? x : x+w,y:i < 2 ? y : y+h) }.accessibilityHidden(true)
-    Text("\(Int(w)) × \(Int(h))").font(.system(size:10,weight:.semibold)).monospacedDigit().foregroundStyle(Color.white).padding(.horizontal,6).frame(height:18).background(accentFill).offset(x:x-1,y:y-24).accessibilityHidden(true)
-    VStack(spacing:10) {
-     Text("Drag out an area to capture it").font(display(19)).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.7)
-     Text("Or open an image, paste one with ⌘V,\nor drop a file anywhere on this stage.").font(.system(size:12)).foregroundStyle(muted).multilineTextAlignment(.center).lineSpacing(4)
-     HStack(spacing:8) {
-      Button { s.capture("Area") } label: { HStack(spacing:8) { Text("Capture area"); Keycap(text:s.shortcuts["Area"]?.label ?? "",onColor:true) } }.buttonStyle(SignalButtonStyle()).disabled(s.capturing)
-      Button { s.open() } label: { Text("Open image") }
-     }.padding(.top,8)
-    }.padding(.horizontal,20).frame(width:w,height:h).offset(x:x,y:y)
-   }
+   }.aspectRatio(canvas.width / max(1,canvas.height), contentMode: .fit).overlay(Rectangle().strokeBorder(Color.black.opacity(0.14),lineWidth:0.5)).shadow(color:.black.opacity(0.24),radius:14,y:5)
+   .onChange(of:s.editingNote) { if $0 == nil { noteFocused = false } }
   }
  }
- var dock: some View {
+}
+// One button of the floating tool bar: a symbol that lights up under the pointer and fills with the accent color while it is the current tool.
+struct DockButton: View {
+ var icon: String
+ var title: String
+ var on = false
+ var action: () -> Void
+ @State private var hovering = false
+ @Environment(\.isEnabled) private var enabled
+ var body: some View {
+  Button(action:action) {
+   Image(systemName:icon).font(.system(size:14,weight:.medium)).frame(width:32,height:30)
+    .foregroundStyle(on ? Color.white : Color.primary)
+    .background(on ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(hovering && enabled ? 0.09 : 0)),in:RoundedRectangle(cornerRadius:7,style:.continuous))
+    .opacity(enabled ? 1 : 0.3).contentShape(Rectangle())
+  }.buttonStyle(.plain).onHover { hovering = $0 }.help(title).accessibilityLabel(title).accessibilityAddTraits(on ? .isSelected : [])
+ }
+}
+struct DockDivider: View { var body: some View { Rectangle().fill(hairline).frame(width:1,height:18).padding(.horizontal,6) } }
+// Tools, then undo and redo, in one floating bar on the system material. Quick markup adds its own controls after them.
+struct ToolDock<Trailing: View>: View {
+ @ObservedObject var s: Studio
+ @ViewBuilder var trailing: Trailing
+ var body: some View {
   HStack(spacing:2) {
-   ForEach(tools,id:\.icon) { t in
-    Button { s.tool = t.icon } label: {
-     Image(systemName:t.icon).font(.system(size:14,weight:.medium)).frame(width:34,height:34)
-      .foregroundStyle(s.tool == t.icon ? Color.white : ink)
-      .background(s.tool == t.icon ? AnyShapeStyle(accentFill) : AnyShapeStyle(Color.clear))
-      .clipShape(RoundedRectangle(cornerRadius:9)).contentShape(Rectangle())
-    }.buttonStyle(.plain).help("\(t.title) (\(t.key.uppercased()))").accessibilityLabel(t.title).accessibilityAddTraits(s.tool == t.icon ? .isSelected : [])
-   }
-   Rectangle().fill(rule).frame(width:1,height:20).padding(.horizontal,6)
-   dockAction("arrow.uturn.backward","Undo (⌘Z)",s.undoStates.isEmpty) { s.undo() }
-   dockAction("arrow.uturn.forward","Redo (⇧⌘Z)",s.redoMarks.isEmpty) { s.redo() }
-  }.padding(6).background(Color.white).clipShape(RoundedRectangle(cornerRadius:15)).overlay(RoundedRectangle(cornerRadius:15).stroke(rule,lineWidth:1)).shadow(color:ink.opacity(0.12),radius:16,y:6)
+   ForEach(tools,id:\.icon) { t in DockButton(icon:toolSymbol(t.icon),title:"\(t.title) (\(t.key.uppercased()))",on:s.tool == t.icon) { s.tool = t.icon } }
+   DockDivider()
+   DockButton(icon:"arrow.uturn.backward",title:"Undo (⌘Z)") { s.undo() }.disabled(s.undoStates.isEmpty)
+   DockButton(icon:"arrow.uturn.forward",title:"Redo (⇧⌘Z)") { s.redo() }.disabled(s.redoMarks.isEmpty)
+   trailing
+  }.padding(5).background(.regularMaterial,in:RoundedRectangle(cornerRadius:13,style:.continuous))
+   .overlay(RoundedRectangle(cornerRadius:13,style:.continuous).strokeBorder(hairline,lineWidth:0.5)).shadow(color:.black.opacity(0.18),radius:14,y:5)
  }
- func dockAction(_ icon:String,_ title:String,_ off:Bool,_ action:@escaping ()->Void)->some View {
-  Button(action:action) { Image(systemName:icon).font(.system(size:14,weight:.medium)).frame(width:34,height:34).foregroundStyle(ink).opacity(off ? 0.3 : 1).contentShape(Rectangle()) }
-   .buttonStyle(.plain).disabled(off).help(title).accessibilityLabel(title)
+}
+extension ToolDock where Trailing == EmptyView { init(s: Studio) { self.init(s:s) { EmptyView() } } }
+// A borderless panel normally refuses keyboard focus; quick markup needs it for tool keys and typing.
+final class MarkupPanel: NSPanel {
+ override var canBecomeKey: Bool { true }
+ override var canBecomeMain: Bool { true }
+}
+// Blurs whatever is on screen behind the panel, so the desktop reads as paused. Also the backing of the floating thumbnail.
+struct BlurBackdrop: NSViewRepresentable {
+ var radius: CGFloat = 0
+ func makeNSView(context: Context) -> NSVisualEffectView {
+  let view = NSVisualEffectView(); view.material = .hudWindow; view.blendingMode = .behindWindow; view.state = .active; view.appearance = NSAppearance(named:.darkAqua)
+  // The blur is composited by the window server, so it is rounded on its own layer rather than by a SwiftUI clip.
+  if radius > 0 { view.wantsLayer = true; view.layer?.cornerRadius = radius; view.layer?.cornerCurve = .continuous; view.layer?.masksToBounds = true }
+  return view
  }
-
- // MARK: Inspector
- func heading(_ title:String)->some View { Text(title).font(.system(size:12,weight:.semibold)) }
- var inspector: some View {
+ func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+}
+// Shown right after an area or window capture: the capture in front of a dimmed screen, with the tool bar and the ways out beneath it.
+// Always dark, like the system's own screenshot controls, because it sits on a dimmed desktop.
+struct QuickMarkupView: View {
+ @ObservedObject var s: Studio
+ @State private var styleOpen = false
+ var body: some View {
+  let natural = s.canvasSize()
+  VStack(spacing:16) {
+   header
+   // Never larger than the capture itself, so a small selection stays crisp instead of being blown up.
+   MarkupCanvas(s:s).frame(maxWidth:natural.width,maxHeight:natural.height).frame(maxWidth:.infinity,maxHeight:.infinity)
+   ToolDock(s:s) { trailing }
+  }
+  .padding(.horizontal,48).padding(.top,44).padding(.bottom,36)
+  .frame(maxWidth:.infinity,maxHeight:.infinity)
+  .background(ZStack { BlurBackdrop(); Color.black.opacity(0.38) }.ignoresSafeArea())
+  .preferredColorScheme(.dark)
+  .background(Group {
+   Button(""){s.undo()}.keyboardShortcut("z").disabled(s.undoStates.isEmpty)
+   Button(""){s.redo()}.keyboardShortcut("z",modifiers:[.command,.shift]).disabled(s.redoMarks.isEmpty)
+   Button(""){s.finishMarkup(copy:true)}.keyboardShortcut("c")
+   Button(""){s.saveFromMarkup()}.keyboardShortcut("s")
+  }.hidden())
+ }
+ var header: some View {
+  HStack(spacing:8) {
+   Text("Markup").fontWeight(.semibold)
+   if let shot = s.shots.first(where:{$0.id == s.selected}) { Text(verbatim:"\(Int(shot.image.size.width)) × \(Int(shot.image.size.height))").monospacedDigit().foregroundStyle(.secondary) }
+   if let t = tools.first(where:{$0.icon == s.tool}) { Text(t.hint).foregroundStyle(.secondary).lineLimit(1) }
+  }
+  .font(.system(size:12)).padding(.horizontal,14).frame(height:28).background(.regularMaterial,in:Capsule()).overlay(Capsule().strokeBorder(hairline,lineWidth:0.5))
+ }
+ @ViewBuilder var trailing: some View {
+  DockDivider()
+  Button { styleOpen.toggle() } label: {
+   Circle().fill(s.color).frame(width:16,height:16).overlay(Circle().strokeBorder(Color.primary.opacity(0.3),lineWidth:0.5)).frame(width:32,height:30).contentShape(Rectangle())
+  }.buttonStyle(.plain).help("Color and Line Width").accessibilityLabel("Color and Line Width")
+   .popover(isPresented:$styleOpen,arrowEdge:.top) { stylePanel }
+  DockDivider()
+  DockButton(icon:"square.and.arrow.down",title:"Save… (⌘S)") { s.saveFromMarkup() }
+  DockButton(icon:"macwindow",title:"Open in Editor") { s.editFromMarkup() }
+  // The default action sits rightmost, as in any dialog: Return copies, Escape is Done.
+  Button("Done") { s.finishMarkup() }
+   .help(s.markupAutoCopy ? "Close; annotations are copied to the clipboard (Escape)" : "Close and keep the capture in this session (Escape)").controlSize(.large).padding(.leading,8)
+  Button("Copy") { s.finishMarkup(copy:true) }.buttonStyle(.borderedProminent).controlSize(.large).help("Copy with annotations and close (Return)").padding(.leading,4).padding(.trailing,3)
+ }
+ var stylePanel: some View {
   VStack(alignment:.leading,spacing:10) {
-   heading("Style")
-   LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:6),count:5),spacing:8) {
-    ForEach(swatches.indices,id:\.self) { i in
-     Button { s.color = swatches[i].1 } label: {
-      Circle().fill(swatches[i].1).frame(width:22,height:22)
-       .overlay(Circle().stroke(rule,lineWidth:1))
-       .padding(4).overlay(Circle().stroke(ink,lineWidth:s.color == swatches[i].1 ? 2 : 0))
-     }.buttonStyle(.plain).help(swatches[i].0).accessibilityLabel(swatches[i].0).accessibilityAddTraits(s.color == swatches[i].1 ? .isSelected : [])
-    }
-    ColorPicker("Custom color",selection:$s.color,supportsOpacity:false).labelsHidden().frame(width:30,height:22).help("Custom color")
-   }
+   SwatchGrid(s:s,custom:false)
    HStack(spacing:8) {
     Text("Width")
     Slider(value:Binding(get:{ s.lineWidth },set:{ s.lineWidth = $0.rounded() }),in:2...18).controlSize(.small)
-    Text("\(Int(s.lineWidth))").monospacedDigit().foregroundStyle(muted).frame(width:18,alignment:.trailing)
+    Text("\(Int(s.lineWidth))").monospacedDigit().foregroundStyle(.secondary).frame(width:18,alignment:.trailing)
    }.font(.system(size:12))
-   Button(role:.destructive) { s.deleteMark() } label: { HStack(spacing:6) { Image(systemName:"trash"); Text("Delete selected mark"); Spacer(minLength:0); Keycap(text:"⌫") }.frame(maxWidth:.infinity) }.disabled(s.selectedMark == nil)
-   Text(s.tool == "drop.halffull" ? "Redaction is burned into the copied and saved image. It cannot be recovered from the file." : s.selectedMark == nil ? "To change a mark, pick Select and click it." : "Mark selected. Drag to move it. Color and width changes apply to it right away.")
-    .font(.system(size:11)).foregroundStyle(muted).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
-   Rectangle().fill(rule).frame(height:1).padding(.vertical,6)
-   heading("Delay before capture")
-   Segmented(options:[("Area","Area"),("Window","Window"),("Screen","Fullscreen")],selection:$s.settingsMode)
-   Segmented(options:[("Off",0),("3 s",3),("5 s",5),("10 s",10)],selection:modeBinding(\.delay))
-   Spacer(minLength:8)
-   Group {
-    Button { s.ocr() } label: { Label("Copy text from image",systemImage:"text.viewfinder").frame(maxWidth:.infinity,alignment:.leading) }
-    Button { s.pin() } label: { Label("Pin above windows",systemImage:"pin").frame(maxWidth:.infinity,alignment:.leading) }
-   }.disabled(s.image == nil)
-   if let url = s.savedURL {
-    VStack(alignment:.leading,spacing:6) {
-     Text("Saved to").font(.system(size:11,weight:.semibold))
-     Text(url.path).font(.system(size:10)).foregroundStyle(muted).textSelection(.enabled).lineLimit(3).help(url.path)
-     Button("Show in Finder") { s.revealSavedImage() }
-     Text("Save again to include later edits.").font(.system(size:10)).foregroundStyle(muted)
-    }.padding(.top,4)
-   }
-  }.padding(16)
-  .onChange(of:s.color) { color in s.applyStyle { $0.tint = NSColor(color) } }
-  .onChange(of:s.lineWidth) { width in s.applyStyle { $0.width = width } }
+  }.padding(14).frame(width:200).preferredColorScheme(.dark)
  }
-
- // MARK: All captures
- var history: some View {
-  let shown = s.shots.filter { s.search.isEmpty || $0.name.localizedCaseInsensitiveContains(s.search) }
-  return VStack(spacing:0) {
-   HStack(spacing:8) {
-    Image(systemName:"magnifyingglass").foregroundStyle(muted)
-    TextField("Search captures by name",text:$s.search).textFieldStyle(.plain)
-   }.font(.system(size:13)).padding(.horizontal,10).frame(height:32).background(Color.white).clipShape(RoundedRectangle(cornerRadius:8)).overlay(RoundedRectangle(cornerRadius:8).stroke(rule,lineWidth:1)).padding(.horizontal,20).padding(.top,16).padding(.bottom,4)
-   ScrollView {
-    if shown.isEmpty {
-     VStack(spacing:10) {
-      Text(s.shots.isEmpty ? "No captures yet" : "No capture matches “\(s.search)”").font(display(17))
-      Text(s.shots.isEmpty ? "Take one, or open an image, and it shows up here." : "Search looks at capture names only.").font(.system(size:12)).foregroundStyle(muted)
-      if s.shots.isEmpty { Button { s.capture("Area") } label: { HStack(spacing:8) { Text("Capture area"); Keycap(text:s.shortcuts["Area"]?.label ?? "",onColor:true) } }.buttonStyle(SignalButtonStyle()).padding(.top,6) }
-     }.frame(maxWidth:.infinity).padding(.top,120)
-    } else {
-     LazyVGrid(columns:[GridItem(.adaptive(minimum:220),spacing:16)],spacing:16) { ForEach(shown) { historyCard($0) } }.padding(20)
-    }
-   }
-  }.frame(maxWidth:.infinity,maxHeight:.infinity).background(surface)
- }
- func historyCard(_ shot: Shot) -> some View {
-  let on = shot.id == s.selected
-  return VStack(alignment:.leading,spacing:0) {
-   Button { s.select(shot.id) } label: {
-    Image(nsImage:shot.image).resizable().aspectRatio(contentMode:.fit).padding(10).frame(height:150).frame(maxWidth:.infinity).background(tile).contentShape(Rectangle())
-   }.buttonStyle(.plain).help("Open in the editor")
-   VStack(alignment:.leading,spacing:3) {
-    TextField("Capture name",text:nameBinding(shot.id)).textFieldStyle(.plain).font(.system(size:13,weight:.semibold))
-    HStack(spacing:6) {
-     Text(shot.date,style:.time)
-     Text("\(Int(shot.image.size.width)) × \(Int(shot.image.size.height))").monospacedDigit()
-     Spacer()
-     Circle().fill(shot.savedURL == nil ? amber : mint).frame(width:6,height:6)
-     Text(shot.savedURL == nil ? "Not saved" : "Saved")
-    }.font(.system(size:11)).foregroundStyle(muted)
-   }.padding(10)
-  }.background(Color.white).clipShape(RoundedRectangle(cornerRadius:10))
-   .overlay(RoundedRectangle(cornerRadius:10).stroke(on ? violet : rule,lineWidth:on ? 2 : 1))
-   .contextMenu { Button("Delete capture",role:.destructive){ s.remove(shot.id) } }
- }
-
- var statusBar: some View {
-  HStack(spacing:7) {
-   Circle().fill(s.capturing ? amber : mint).frame(width:6,height:6)
-   Text(s.status).lineLimit(1)
-   Spacer()
-   if s.section != "History", let t = tools.first(where:{$0.icon == s.tool}) { Text("\(t.title) (\(t.key.uppercased())): \(t.hint.prefix(1).lowercased() + t.hint.dropFirst())").lineLimit(1).truncationMode(.tail) }
-  }.font(.system(size:11)).foregroundStyle(muted).padding(.horizontal,16).frame(height:28).background(Color.white)
- }
-
- // MARK: Settings
- func card<V: View>(_ title:String,@ViewBuilder _ content:()->V)->some View {
-  VStack(alignment:.leading,spacing:12) { Text(title).font(display(13)); content() }
-   .padding(16).frame(maxWidth:.infinity,alignment:.leading).background(Color.white).clipShape(RoundedRectangle(cornerRadius:12)).overlay(RoundedRectangle(cornerRadius:12).stroke(rule,lineWidth:1))
- }
- func row<V: View>(_ title:String,@ViewBuilder _ control:()->V)->some View { HStack { Text(title).font(.system(size:13)); Spacer(); control() }.frame(minHeight:26) }
- func toggleRow(_ title:String,_ isOn:Binding<Bool>)->some View { row(title) { Toggle(title,isOn:isOn).labelsHidden().toggleStyle(.switch).controlSize(.small) } }
- func note(_ text:String)->some View { Text(text).font(.system(size:11)).foregroundStyle(muted).lineSpacing(3).fixedSize(horizontal:false,vertical:true) }
- var settings: some View {
-  VStack(spacing:0) {
-   HStack { Text("Settings").font(display(20)); Spacer() }.padding(.horizontal,24).padding(.top,22).padding(.bottom,14)
-   ScrollView { VStack(alignment:.leading,spacing:14) { afterCaptureCard; thumbnailCard; shortcutCard; everydayCard }.padding(.horizontal,24).padding(.bottom,16) }.frame(maxHeight:540)
-   Rectangle().fill(rule).frame(height:1)
-   HStack {
-    Button("Open Screen Recording settings"){NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)}
-    Spacer()
-    Button("Done"){s.settings=false}.buttonStyle(SignalButtonStyle()).keyboardShortcut(.defaultAction)
-   }.padding(.horizontal,24).padding(.vertical,14).background(Color.white)
-  }.frame(width:600).background(surface)
- }
- var afterCaptureCard: some View {
-  card("After a capture") {
-   Segmented(options:[("Area","Area"),("Window","Window"),("Full screen","Fullscreen")],selection:$s.settingsMode)
-   note(s.settingsMode == "Area" ? "Drag to select an area. Escape cancels without changing the clipboard." : s.settingsMode == "Window" ? "Click a window to capture it. Escape cancels." : "Captures the main display after the selected delay.")
-   row("Then") { Picker("Then",selection:modeBinding(\.destination)) { Text("Show thumbnail").tag("Thumbnail");Text("Open editor").tag("Editor");Text("Keep working").tag("Quiet") }.labelsHidden().frame(width:190) }
-   row("Delay") { Picker("Delay",selection:modeBinding(\.delay)) { Text("None").tag(0);Text("3 seconds").tag(3);Text("5 seconds").tag(5);Text("10 seconds").tag(10) }.labelsHidden().frame(width:190) }
-   toggleRow("Copy the original to the clipboard",modeBinding(\.copyAutomatically))
-   toggleRow("Include the pointer",modeBinding(\.includeCursor))
-   if s.settingsMode == "Window" { toggleRow("Include the window shadow",modeBinding(\.windowShadow)) }
-   note("Copy again in the editor to include annotations. Captures stay in the session list until you quit.")
-  }
- }
- var thumbnailCard: some View {
-  card("Floating thumbnail") {
-   note("Applies to every capture mode.")
-   row("Position") { Picker("Position",selection:$s.workflow.corner) { ForEach(["Bottom right","Bottom left","Top right","Top left"],id:\.self) { Text($0) } }.labelsHidden().frame(width:190) }
-   row("Dismiss after") { Picker("Dismiss after",selection:$s.workflow.duration) { Text("4 seconds").tag(4);Text("8 seconds").tag(8);Text("15 seconds").tag(15);Text("Until dismissed").tag(0) }.labelsHidden().frame(width:190) }
-   row("Size") { Segmented(options:[("Small",220),("Medium",280),("Large",360)],selection:$s.workflow.thumbnailWidth).frame(width:190) }
-   toggleRow("Play a sound after capture",$s.workflow.sound)
-   Button("Reset capture preferences") { s.workflow = CaptureWorkflow() }
-  }
- }
- var shortcutCard: some View {
-  card("Capture shortcuts") {
-   note("These work in every app, even when Snapline is in the background.")
-   ForEach(["Area","Window","Fullscreen"],id: \.self) { action in
-    row(action == "Fullscreen" ? "Full screen" : action) {
-     Button { s.recording=action;s.shortcutMessage="Press a combination for \(action). Escape cancels." } label: {
-      Text(s.recording == action ? "Press keys…" : s.shortcuts[action]?.label ?? "Set shortcut").font(.system(size:12,weight:.semibold)).monospacedDigit()
-       .frame(width:130,height:28).background(s.recording == action ? violet.opacity(0.08) : surface).clipShape(RoundedRectangle(cornerRadius:7))
-       .overlay(RoundedRectangle(cornerRadius:7).stroke(s.recording == action ? violet : rule,lineWidth:s.recording == action ? 2 : 1)).contentShape(Rectangle())
-     }.buttonStyle(.plain)
-    }
-   }
-   Text(s.shortcutMessage).font(.system(size:11)).foregroundStyle(muted).frame(height:30,alignment:.topLeading)
-   Button("Restore default shortcuts"){if s.updateShortcuts(CaptureShortcut.defaults) {s.recording=nil;s.shortcutMessage="Default shortcuts restored."}}
-  }
- }
- var everydayCard: some View {
-  card("Everyday shortcuts") {
-   LazyVGrid(columns:[GridItem(.flexible(),alignment:.leading),GridItem(.flexible(),alignment:.leading),GridItem(.flexible(),alignment:.leading)],alignment:.leading,spacing:10) {
-    ForEach([("⌘O","Open image"),("⌘V","Paste image"),("⌘S","Save PNG"),("⌘Z","Undo"),("⇧⌘Z","Redo"),("⌘,","Settings")],id:\.0) { key,label in HStack(spacing:8) { Keycap(text:key); Text(label).font(.system(size:12)) } }
-   }
-   note("Each capture keeps its own annotations and undo steps. Rename captures in All captures, and right-click one to delete it.")
-  }
- }
- func modeBinding<T>(_ key: WritableKeyPath<CapturePreferences,T>) -> Binding<T> { Binding(get:{(s.workflow.modes[s.settingsMode] ?? CapturePreferences())[keyPath:key]},set:{value in var prefs=s.workflow.modes[s.settingsMode] ?? CapturePreferences();prefs[keyPath:key]=value;s.workflow.modes[s.settingsMode]=prefs}) }
 }
-
+// The floating thumbnail: a small dark panel on the HUD material, in the corner chosen in Settings.
 struct CapturePreview: View {
  var image: NSImage
  var copied: Bool
@@ -902,14 +950,15 @@ struct CapturePreview: View {
  var body: some View {
   VStack(spacing:8) {
    HStack(spacing:6) {
-    Image(systemName:copied || copiedAgain ? "checkmark.circle.fill" : "photo").foregroundStyle(copied || copiedAgain ? mint : Color.white)
-    Text(copied || copiedAgain ? "Copied to clipboard" : "Capture ready").lineLimit(1)
+    Image(systemName:copied || copiedAgain ? "checkmark.circle.fill" : "photo").foregroundStyle(copied || copiedAgain ? Color.green : Color.secondary)
+    Text(copied || copiedAgain ? "Copied to Clipboard" : "Capture Ready").lineLimit(1)
     Spacer()
-    Button(action:dismiss){ Image(systemName:"xmark").font(.system(size:10,weight:.bold)).frame(width:20,height:20).contentShape(Rectangle()) }.buttonStyle(.plain).help("Dismiss thumbnail").accessibilityLabel("Dismiss thumbnail")
-   }.font(.system(size:11,weight:.medium)).foregroundStyle(Color.white)
-   Button(action:edit) { Image(nsImage:image).resizable().aspectRatio(contentMode:.fit).frame(maxWidth:.infinity).frame(height:125).background(Color.black.opacity(0.3)).clipShape(RoundedRectangle(cornerRadius:8)).contentShape(Rectangle()) }.buttonStyle(.plain).help("Open capture to annotate and draw")
-   HStack(spacing:6) { Button("Edit",action:edit).buttonStyle(SignalButtonStyle());Button("Copy"){copiedAgain = copy()};Button("Save…",action:save);Spacer(minLength:0) }
-  }.padding(12).buttonStyle(QuietButtonStyle(dark:true)).background(stage).clipShape(RoundedRectangle(cornerRadius:16)).overlay(RoundedRectangle(cornerRadius:16).stroke(accentTint,lineWidth:1.5))
+    Button(action:dismiss){ Image(systemName:"xmark.circle.fill").font(.system(size:14)).foregroundStyle(.secondary).frame(width:20,height:20).contentShape(Rectangle()) }.buttonStyle(.plain).help("Dismiss").accessibilityLabel("Dismiss thumbnail")
+   }.font(.system(size:11,weight:.medium))
+   Button(action:edit) { Image(nsImage:image).resizable().aspectRatio(contentMode:.fit).frame(maxWidth:.infinity).frame(height:125).background(Color.black.opacity(0.3)).clipShape(RoundedRectangle(cornerRadius:6,style:.continuous)).contentShape(Rectangle()) }.buttonStyle(.plain).help("Open capture to annotate and draw")
+   HStack(spacing:6) { Button("Edit",action:edit);Button("Copy"){copiedAgain = copy()};Button("Save…",action:save);Spacer(minLength:0) }.controlSize(.small)
+  }.padding(10).frame(maxWidth:.infinity,maxHeight:.infinity).background(BlurBackdrop(radius:14)).clipShape(RoundedRectangle(cornerRadius:14,style:.continuous))
+   .overlay(RoundedRectangle(cornerRadius:14,style:.continuous).strokeBorder(Color.white.opacity(0.16),lineWidth:1)).preferredColorScheme(.dark)
  }
 }
 extension ContentView {
@@ -931,7 +980,7 @@ extension ContentView {
  check(Set(s.shortcuts.values.map { "\($0.code)-\($0.modifiers)" }).count == 3)
  s.add(image,name:"Editing checks")
  let rect = Mark(tool:"rectangle",start:CGPoint(x:0.1,y:0.1),end:CGPoint(x:0.7,y:0.7),tint:.systemRed,width:8)
- s.commit([rect]); s.selectedMark = rect.id; s.lineWidth = 12; s.restyle(); check(s.marks[0].width == 12)
+ s.commit([rect]); s.selectedMark = rect.id; s.lineWidth = 12; check(s.marks[0].width == 12)
  s.undo(); check(s.marks[0].width == 8); s.redo(); check(s.marks[0].width == 12)
  s.selectedMark = rect.id; s.deleteMark(); check(s.marks.isEmpty); s.undo(); check(s.marks.count == 1)
  let base = NSImage(size:NSSize(width:100,height:100)); base.lockFocus();NSColor.white.setFill();NSRect(x:0,y:0,width:100,height:100).fill();base.unlockFocus()
@@ -940,6 +989,7 @@ extension ContentView {
  let center = bitmap.colorAt(x:bitmap.pixelsWide/2,y:bitmap.pixelsHigh/2)!.usingColorSpace(.deviceRGB)!
  check(center.redComponent < 0.01 && center.greenComponent < 0.01 && center.blueComponent < 0.01)
  check(CapturePreferences().destination == "Thumbnail" && CapturePreferences().copyAutomatically)
+ check(CaptureWorkflow().modes["Area"]?.destination == "Markup" && CaptureWorkflow().modes["Window"]?.destination == "Markup" && CaptureWorkflow().modes["Fullscreen"]?.destination == "Thumbnail")
  var counter = Mark(tool:"number.circle",start:CGPoint(x:0.2,y:0.5),end:CGPoint(x:0.2,y:0.5),text:"1",tint:.systemRed)
  s.add(image,name:"Live style"); let line = Mark(tool:"line.diagonal",start:.zero,end:CGPoint(x:1,y:1),width:4)
  s.commit([line]); s.selectedMark = line.id
@@ -951,6 +1001,12 @@ extension ContentView {
  check(s.marks.count == 1 && s.marks[0].text == "1" && s.marks[0].note == "Second")
  check(s.numberedNote(at:CGPoint(x:60,y:50)) == second.id && s.numberedNote(at:CGPoint(x:130,y:30)) == second.id && s.numberedNote(at:CGPoint(x:10,y:10)) == nil)
  s.undo(); check(s.marks.count == 2 && s.marks[1].text == "2")
+ // Text still being typed when you copy is committed first, so it is part of the image.
+ s.editingNote = second.id; s.noteDraft = "Typed, not submitted"; _ = s.flattened()
+ check(s.editingNote == nil && s.marks.first(where:{$0.id == second.id})?.note == "Typed, not submitted")
+ let typedText = Mark(tool:"textformat",start:CGPoint(x:0.1,y:0.1),end:CGPoint(x:0.1,y:0.1),text:"")
+ s.commit(s.marks + [typedText]); s.editingNote = typedText.id; s.noteDraft = "Hello"; _ = s.flattened()
+ check(s.marks.first(where:{$0.id == typedText.id})?.text == "Hello")
  let plain = s.render(base,marks:[counter])
  counter.note = "Note"
  let noted = s.render(base,marks:[counter])
@@ -959,38 +1015,173 @@ extension ContentView {
  let column = NSBitmapImageRep(data:noted.tiffRepresentation!)!
  let far = column.colorAt(x:column.pixelsWide-3,y:column.pixelsHigh-3)!.usingColorSpace(.deviceRGB)!
  check(far.redComponent > 0.99 && far.greenComponent > 0.99 && far.blueComponent > 0.99)
+ // Copy writes PNG without touching the real clipboard.
+ let board = NSPasteboard(name:NSPasteboard.Name("com.bramvgent.snapline.selftest"))
+ // macOS also lists TIFF, converted only if an app asks for it; the data we write, and the first type apps see, is PNG.
+ check(s.copy(to:board) && board.types?.first == .png && board.data(forType:.png)?.prefix(4) == Data([0x89,0x50,0x4E,0x47]))
+ board.releaseGlobally()
  guard failures == 0 else { fflush(stdout); exit(1) }
- print("PASS: style undo, deletion undo, flattened redaction, counter notes, default capture flow")
+ print("PASS: style undo, deletion undo, flattened redaction, counter notes, default capture flow, PNG clipboard")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
  NSApp.terminate(nil)
  }
- func screenshotIfNeeded(){let args=CommandLine.arguments;guard let idx=args.firstIndex(of:"--screenshot"),args.count>idx+1 else{return};DispatchQueue.main.asyncAfter(deadline:.now()+2.5){guard let first=NSApp.windows.first,let view=(first.attachedSheet ?? first).contentView,let rep=view.bitmapImageRepForCachingDisplay(in:view.bounds) else{NSApp.terminate(nil);return};view.cacheDisplay(in:view.bounds,to:rep);if let data=rep.representation(using:.png,properties:[:]){try? data.write(to:URL(fileURLWithPath:args[idx+1]))};if first.attachedSheet != nil { exit(0) };NSApp.terminate(nil)}}
+ func screenshotIfNeeded() {
+  let args = CommandLine.arguments
+  guard let idx = args.firstIndex(of:"--screenshot"), args.count > idx+1 else { return }
+  DispatchQueue.main.asyncAfter(deadline:.now()+2.5) {
+   guard let first = Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
+   let target = first.attachedSheet ?? first
+   // The frame view rather than the content view, so the title bar and toolbar are part of the picture.
+   guard let view = target.contentView?.superview ?? target.contentView, let rep = view.bitmapImageRepForCachingDisplay(in:view.bounds) else { NSApp.terminate(nil); return }
+   view.cacheDisplay(in:view.bounds,to:rep)
+   if let data = rep.representation(using:.png,properties:[:]) { try? data.write(to:URL(fileURLWithPath:args[idx+1])) }
+   if first.attachedSheet != nil { exit(0) }
+   NSApp.terminate(nil)
+  }
+ }
 }
-@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+extension NSToolbarItem.Identifier {
+ static let captureArea = Self("captureArea"), captureWindow = Self("captureWindow"), captureScreen = Self("captureScreen")
+ static let openImage = Self("openImage"), copyImage = Self("copyImage"), saveImage = Self("saveImage"), searchCaptures = Self("searchCaptures"), inspector = Self("inspector")
+}
+@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToolbarDelegate, NSToolbarItemValidation, NSSearchFieldDelegate {
  private var workspace: NSWindow?
  private var statusItem: NSStatusItem?
+ private var chrome: AnyCancellable?
  private var headless: Bool { CommandLine.arguments.contains("--screenshot") || CommandLine.arguments.contains("--self-test") }
  func applicationWillFinishLaunching(_ notification: Notification) {
   // Snapline lives in the menu bar: no Dock icon and no entry in the app switcher.
   NSApp.setActivationPolicy(.accessory)
+  // For checking the dark appearance without changing the system setting.
+  if CommandLine.arguments.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
  }
  func applicationDidFinishLaunching(_ notification: Notification) {
   // Own the workspace explicitly so startup never depends on SwiftUI's
   // asynchronous scene creation or a previously restored window position.
+  let studio = Studio.shared
   let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 790),
                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                         backing: .buffered, defer: false)
   window.title = "Snapline"
-  window.titleVisibility = .hidden
-  window.titlebarAppearsTransparent = true
   window.isReleasedWhenClosed = false
   window.minSize = NSSize(width: 1080, height: 720)
+  // Sidebar and content are a standard split view, so the sidebar gets the system material,
+  // runs the full height of the window and collapses the usual way.
+  let split = NSSplitViewController()
+  let sidebar = NSSplitViewItem(sidebarWithViewController: host(SidebarView(s: studio)))
+  sidebar.minimumThickness = 220
+  sidebar.maximumThickness = 320
+  let content = NSSplitViewItem(viewController: host(ContentView()))
+  content.titlebarSeparatorStyle = .line
+  split.addSplitViewItem(sidebar)
+  split.addSplitViewItem(content)
+  window.contentViewController = split
+  window.setContentSize(NSSize(width: 1200, height: 790))
+  let toolbar = NSToolbar(identifier: "Snapline")
+  toolbar.delegate = self
+  toolbar.displayMode = .iconOnly
+  window.toolbar = toolbar
+  window.toolbarStyle = .unified
   workspace = window
-  window.contentView = NSHostingView(rootView: ContentView())
+  studio.editorWindow = window
+  // The title, subtitle and toolbar follow whatever is open.
+  chrome = studio.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshChrome() }
+  refreshChrome()
   window.center()
   installMainMenu()
-  if headless { window.orderFront(nil) } else { installStatusItem(); showWorkspace() }
+  if CommandLine.arguments.contains("--self-test") { window.orderFront(nil) } else { if !headless { installStatusItem() }; showWorkspace() }
  }
+ private func host<V: View>(_ view: V) -> NSViewController {
+  let controller = NSHostingController(rootView: view)
+  // The split view and the window decide the sizes, not the SwiftUI content.
+  controller.sizingOptions = []
+  return controller
+ }
+ private func refreshChrome() {
+  guard let window = workspace else { return }
+  let studio = Studio.shared
+  var title = "Snapline", subtitle = ""
+  if studio.section == "History" {
+   title = "All Captures"; subtitle = studio.shots.count == 1 ? "1 capture" : "\(studio.shots.count) captures"
+  } else if let shot = studio.shots.first(where: { $0.id == studio.selected }) {
+   let canvas = studio.canvasSize()
+   title = shot.name.isEmpty ? "Untitled" : shot.name
+   subtitle = "\(Int(shot.image.size.width)) × \(Int(shot.image.size.height))" + (canvas == shot.image.size ? "" : " (\(Int(canvas.width)) × \(Int(canvas.height)) with notes)") + (shot.savedURL == nil ? " · Not saved" : " · Saved")
+  }
+  if window.title != title { window.title = title }
+  if window.subtitle != subtitle { window.subtitle = subtitle }
+  window.toolbar?.validateVisibleItems()
+ }
+
+ // MARK: Toolbar
+ private let toolbarItems: [NSToolbarItem.Identifier: (label: String, symbol: String, tip: String)] = [
+  .captureArea: ("Area", "rectangle.dashed", "Capture Area"), .captureWindow: ("Window", "macwindow", "Capture Window"), .captureScreen: ("Screen", "display", "Capture Screen"),
+  .openImage: ("Open", "photo.badge.plus", "Open Image (⌘O)"), .copyImage: ("Copy", "doc.on.doc", "Copy with Annotations"),
+  .saveImage: ("Save", "square.and.arrow.down", "Save as PNG (⌘S)"), .inspector: ("Inspector", "sidebar.trailing", "Show or Hide the Inspector")
+ ]
+ private let captureModes: [NSToolbarItem.Identifier: String] = [.captureArea: "Area", .captureWindow: "Window", .captureScreen: "Fullscreen"]
+ func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+  [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .captureArea, .captureWindow, .captureScreen, .space, .openImage, .copyImage, .saveImage, .space, .searchCaptures, .inspector]
+ }
+ func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarDefaultItemIdentifiers(toolbar) }
+ func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+  if id == .searchCaptures {
+   // A search field of a fixed, modest width; left to itself the system search item stretches across the toolbar.
+   let item = NSToolbarItem(itemIdentifier: id)
+   let field = NSSearchField()
+   field.placeholderString = "Search"
+   field.delegate = self
+   field.target = self
+   field.action = #selector(searchChanged(_:))
+   field.translatesAutoresizingMaskIntoConstraints = false
+   field.widthAnchor.constraint(equalToConstant: 170).isActive = true
+   item.label = "Search"
+   item.view = field
+   return item
+  }
+  guard let spec = toolbarItems[id] else { return nil }
+  let item = NSToolbarItem(itemIdentifier: id)
+  item.label = spec.label
+  item.toolTip = spec.tip
+  item.image = NSImage(systemSymbolName: spec.symbol, accessibilityDescription: spec.tip)
+  item.isBordered = true
+  item.target = self
+  item.action = #selector(toolbarAction(_:))
+  return item
+ }
+ func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+  let studio = Studio.shared
+  if let mode = captureModes[item.itemIdentifier] {
+   // Capture shortcuts can be changed in Settings, so the tooltips are kept current here.
+   item.toolTip = (toolbarItems[item.itemIdentifier]?.tip ?? "") + (studio.shortcuts[mode].map { " (\($0.label))" } ?? "")
+   return !studio.capturing
+  }
+  switch item.itemIdentifier {
+  case .copyImage, .saveImage: return studio.image != nil && studio.section != "History"
+  case .inspector: return studio.section != "History"
+  default: return true
+  }
+ }
+ @objc private func toolbarAction(_ sender: NSToolbarItem) {
+  let studio = Studio.shared
+  if let mode = captureModes[sender.itemIdentifier] { studio.capture(mode); return }
+  switch sender.itemIdentifier {
+  case .openImage: studio.open()
+  case .copyImage: studio.copy()
+  case .saveImage: studio.save()
+  case .inspector: withAnimation(.easeInOut(duration: 0.2)) { studio.inspector.toggle() }
+  default: break
+  }
+ }
+ // Typing in the search field shows All Captures, filtered by name.
+ @objc private func searchChanged(_ sender: NSSearchField) {
+  let studio = Studio.shared
+  guard studio.search != sender.stringValue else { return }
+  studio.search = sender.stringValue
+  if !sender.stringValue.isEmpty, studio.section != "History" { studio.finishNote(); studio.section = "History" }
+ }
+ func controlTextDidChange(_ notification: Notification) { if let field = notification.object as? NSSearchField { searchChanged(field) } }
+
  // Without a Dock icon there is no visible menu bar, but its key equivalents still work while a Snapline window is focused.
  private func installMainMenu() {
   let main = NSMenu()
