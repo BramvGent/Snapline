@@ -93,7 +93,10 @@ final class GlobalShortcuts {
  @Published var tool = "arrow.up.right"
  @Published var section = "Workspace"
  @Published var status = "Ready"
- @Published var settings = false
+ // True while the Settings window is open; setting it opens or closes the window (Settings.swift).
+ @Published var settings = false { didSet { if !settings { recording = nil }; SettingsWindow.shared.sync(open: settings) } }
+ // Settings is the window being typed in: capture shortcuts and the editor's keys stay out of the way.
+ var settingsFocused: Bool { settings && SettingsWindow.shared.isKey }
  @Published var padding: Double = 36
  @Published var radius: Double = 12
  @Published var shadow = true
@@ -107,7 +110,7 @@ final class GlobalShortcuts {
  var previewDismissal: DispatchWorkItem?
  func dismissPreview() { previewDismissal?.cancel(); previewDismissal = nil; preview?.orderOut(nil); preview = nil }
  func showEditor(_ id: UUID) {
-  dismissPreview(); select(id); settings = false
+  dismissPreview(); select(id)
   NSApp.unhide(nil); editorWindow?.deminiaturize(nil); editorWindow?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
  }
  func showPreview(_ shot: Shot, screen: NSScreen?, copied: Bool) {
@@ -128,7 +131,7 @@ final class GlobalShortcuts {
  var markupRestore: (() -> Void)?
  func showMarkup(_ id: UUID, screen: NSScreen?, autoCopy: Bool, restore: (() -> Void)?) {
   dismissPreview(); dismissMarkup()
-  select(id); settings = false
+  select(id)
   markupAutoCopy = autoCopy; markupRestore = restore
   let frame = (screen ?? NSScreen.main)?.frame ?? NSRect(x:0,y:0,width:1440,height:900)
   let panel = MarkupPanel(contentRect:frame, styleMask:[.borderless], backing:.buffered, defer:false)
@@ -241,12 +244,14 @@ final class GlobalShortcuts {
   default: capture(action)
   }
  }
- func showSettings() { NSApp.unhide(nil); editorWindow?.deminiaturize(nil); editorWindow?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); settings = true }
+ func showSettings(_ tab: SettingsTab? = nil) { if let tab { SettingsWindow.shared.select(tab) }; settings = true }
+ // One capture mode's preferences, for the mode picked in Settings and in the inspector.
+ func modeBinding<T>(_ key: WritableKeyPath<CapturePreferences,T>) -> Binding<T> { Binding(get:{ (self.workflow.modes[self.settingsMode] ?? CapturePreferences())[keyPath:key] },set:{ value in var prefs = self.workflow.modes[self.settingsMode] ?? CapturePreferences(); prefs[keyPath:key] = value; self.workflow.modes[self.settingsMode] = prefs }) }
  func installKeyboard() {
   guard keyMonitor == nil else { return }
   globalShortcuts.fire = { [weak self] action in
    Task { @MainActor [weak self] in
-    guard let self, self.recording == nil, !(NSApp.isActive && self.settings) else { return }
+    guard let self, self.recording == nil, !(NSApp.isActive && self.settingsFocused) else { return }
     self.perform(action)
    }
   }
@@ -272,7 +277,7 @@ final class GlobalShortcuts {
     var proposed = self.shortcuts; proposed[action] = candidate
     if self.updateShortcuts(proposed) { self.recording = nil; self.shortcutMessage = "Shortcut saved. Works in every app." }; return nil
    }
-   if self.settings { return event }
+   if self.settingsFocused { return event }
    if flags.isEmpty, self.section == "Workspace", self.image != nil, let window = NSApp.keyWindow, window === self.editorWindow || window === self.markup, !(window.firstResponder is NSTextView) {
     if event.keyCode == 51 || event.keyCode == 117 { if self.selectedMark != nil { self.deleteMark(); return nil } }
     else if event.keyCode == 53 { if self.selectedMark != nil { self.selectedMark = nil; return nil } }
@@ -630,7 +635,6 @@ struct ContentView: View {
  var body: some View {
   Group { if s.section == "History" { history } else { workspace } }
   .frame(minWidth:600,minHeight:420)
-  .sheet(isPresented:$s.settings) { settings }
   .onAppear { s.installKeyboard(); if CommandLine.arguments.contains("--demo") {
    let demo = NSImage(size:NSSize(width:1000,height:620));demo.lockFocus();NSColor(calibratedRed:0.95,green:0.96,blue:0.99,alpha:1).setFill();NSRect(x:0,y:0,width:1000,height:620).fill()
    ("A clearer way to share an idea." as NSString).draw(at:NSPoint(x:90,y:430),withAttributes:[.font:NSFont.systemFont(ofSize:38,weight:.bold),.foregroundColor:NSColor.darkGray])
@@ -641,8 +645,7 @@ struct ContentView: View {
    if CommandLine.arguments.contains("--markup"), let id = s.selected { s.showMarkup(id,screen:nil,autoCopy:false,restore:nil) }
    if CommandLine.arguments.contains("--thumbnail"), let shot = s.shots.first { s.showPreview(shot,screen:nil,copied:true) }
    if CommandLine.arguments.contains("--finder") { MenuBarFinder.shared.open() }
-  }; if CommandLine.arguments.contains("--history") { s.section = "History" }; if CommandLine.arguments.contains("--settings") { s.settings = true }; if CommandLine.arguments.contains("--self-test") { selfTest() }; screenshotIfNeeded() }
-  .onChange(of:s.settings) { if !$0 { s.recording = nil } }
+  }; if CommandLine.arguments.contains("--history") { s.section = "History" }; if CommandLine.arguments.contains("--settings") { s.showSettings(CommandLine.arguments.firstIndex(of:"--tab").flatMap { CommandLine.arguments.dropFirst($0+1).first }.flatMap(SettingsTab.init)) }; if CommandLine.arguments.contains("--self-test") { selfTest() }; screenshotIfNeeded()  }
   .background(Group {
    Button(""){s.open()}.keyboardShortcut("o")
    Button(""){s.paste()}.keyboardShortcut("v")
@@ -711,7 +714,7 @@ struct ContentView: View {
     Divider()
     group("Timer") {
      Picker("Capture Mode",selection:$s.settingsMode) { Text("Area").tag("Area"); Text("Window").tag("Window"); Text("Screen").tag("Fullscreen") }.pickerStyle(.segmented).labelsHidden()
-     HStack { Text("Delay"); Spacer(); Picker("Delay",selection:modeBinding(\.delay)) { Text("None").tag(0); Text("3 Seconds").tag(3); Text("5 Seconds").tag(5); Text("10 Seconds").tag(10) }.labelsHidden().fixedSize() }
+     HStack { Text("Delay"); Spacer(); Picker("Delay",selection:s.modeBinding(\.delay)) { Text("None").tag(0); Text("3 Seconds").tag(3); Text("5 Seconds").tag(5); Text("10 Seconds").tag(10) }.labelsHidden().fixedSize() }
     }
     Divider()
     group("Image") {
@@ -763,53 +766,6 @@ struct ContentView: View {
   }.contextMenu { Button("Delete",role:.destructive){ s.remove(shot.id) } }
  }
 
- // MARK: Settings: a grouped form, the way System Settings lays its panes out.
- var settings: some View {
-  VStack(spacing:0) {
-   Form {
-    Section {
-     Picker("Capture Mode",selection:$s.settingsMode) { Text("Area").tag("Area"); Text("Window").tag("Window"); Text("Screen").tag("Fullscreen") }.pickerStyle(.segmented).labelsHidden()
-     Picker("After Capture",selection:modeBinding(\.destination)) { Text("Quick Markup").tag("Markup");Text("Show Thumbnail").tag("Thumbnail");Text("Open Editor").tag("Editor");Text("Keep Working").tag("Quiet") }
-     Picker("Timer",selection:modeBinding(\.delay)) { Text("None").tag(0);Text("3 Seconds").tag(3);Text("5 Seconds").tag(5);Text("10 Seconds").tag(10) }
-     Toggle("Copy to Clipboard",isOn:modeBinding(\.copyAutomatically))
-     Toggle("Show Pointer",isOn:modeBinding(\.includeCursor))
-     if s.settingsMode == "Window" { Toggle("Include Window Shadow",isOn:modeBinding(\.windowShadow)) }
-    } header: { Text("Capture") } footer: {
-     footnote((s.settingsMode == "Area" ? "Drag to select an area. Escape cancels without changing the clipboard." : s.settingsMode == "Window" ? "Click a window to capture it. Escape cancels." : "Captures the main display after the timer.") + " The original is copied; copy again in the editor to include annotations.")
-    }
-    Section {
-     Picker("Position",selection:$s.workflow.corner) { ForEach(["Bottom right","Bottom left","Top right","Top left"],id:\.self) { Text($0.capitalized).tag($0) } }
-     Picker("Dismiss After",selection:$s.workflow.duration) { Text("4 Seconds").tag(4);Text("8 Seconds").tag(8);Text("15 Seconds").tag(15);Text("Never").tag(0) }
-     Picker("Size",selection:$s.workflow.thumbnailWidth) { Text("Small").tag(220);Text("Medium").tag(280);Text("Large").tag(360) }
-     Toggle("Play Sound",isOn:$s.workflow.sound)
-    } header: { Text("Floating Thumbnail") } footer: { footnote("Applies to every capture mode.") }
-    MenuBarSettings()
-    Section {
-     ForEach(CaptureShortcut.actions,id:\.self) { action in
-      let title = CaptureShortcut.title(action), on = s.recording == action
-      LabeledContent(title) {
-       Button { s.recording = action; s.shortcutMessage = "Press a combination for \(title). Escape cancels." + (CaptureShortcut.defaults[action] == nil ? " Delete removes it." : "") } label: { Text(on ? "Type Shortcut" : s.shortcuts[action]?.label ?? "Record Shortcut").monospacedDigit().frame(minWidth:96) }
-        .overlay(RoundedRectangle(cornerRadius:6,style:.continuous).strokeBorder(Color.accentColor,lineWidth:on ? 2 : 0))
-      }
-     }
-    } header: { Text("Shortcuts") } footer: { footnote("These work in every app, even when Snapline is in the background. " + s.shortcutMessage) }
-    Section("In the Editor") {
-     ForEach([("Open Image","⌘O"),("Paste Image","⌘V"),("Save","⌘S"),("Undo","⌘Z"),("Redo","⇧⌘Z"),("Settings","⌘,")],id:\.0) { label, key in LabeledContent(label) { Shortcut(text:key) } }
-    }
-    Section {
-     Button("Reset Capture Settings") { s.workflow = CaptureWorkflow() }
-     Button("Restore Default Shortcuts") { if s.updateShortcuts(CaptureShortcut.defaults) { s.recording = nil; s.shortcutMessage = "Default shortcuts restored." } }
-    }
-   }.formStyle(.grouped)
-   Divider()
-   HStack {
-    Button("Screen Recording Settings…") { NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!) }
-    Spacer()
-    Button("Done") { s.settings = false }.keyboardShortcut(.defaultAction)
-   }.padding(.horizontal,20).padding(.vertical,12)
-  }.frame(width:540,height:640)
- }
- func modeBinding<T>(_ key: WritableKeyPath<CapturePreferences,T>) -> Binding<T> { Binding(get:{(s.workflow.modes[s.settingsMode] ?? CapturePreferences())[keyPath:key]},set:{value in var prefs=s.workflow.modes[s.settingsMode] ?? CapturePreferences();prefs[keyPath:key]=value;s.workflow.modes[s.settingsMode]=prefs}) }
 }
 
 // The capture with its marks, and everything that draws, selects, moves and types on it. Used by the workspace stage and by quick markup.
@@ -1107,7 +1063,7 @@ extension ContentView {
   let args = CommandLine.arguments
   guard let idx = args.firstIndex(of:"--screenshot"), args.count > idx+1 else { return }
   DispatchQueue.main.asyncAfter(deadline:.now()+2.5) {
-   guard let first = MenuBarFinder.shared.panel ?? Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
+   guard let first = MenuBarFinder.shared.panel ?? SettingsWindow.shared.visibleWindow ?? Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
    let target = first.attachedSheet ?? first
    // The frame view rather than the content view, so the title bar and toolbar are part of the picture.
    guard let view = target.contentView?.superview ?? target.contentView, let rep = view.bitmapImageRepForCachingDisplay(in:view.bounds) else { NSApp.terminate(nil); return }
@@ -1325,7 +1281,7 @@ extension NSToolbarItem.Identifier {
  @objc private func findMenuBarItem() { MenuBarFinder.shared.open() }
  @objc private func openWorkspace() { showWorkspace() }
  @objc private func openImage() { showWorkspace(); Studio.shared.open() }
- @objc private func openSettings() { showWorkspace(); Studio.shared.settings = true }
+ @objc private func openSettings() { Studio.shared.showSettings() }
  private func showWorkspace() {
   guard let window = workspace else { return }
   NSApp.unhide(nil)

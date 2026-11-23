@@ -272,7 +272,7 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
  }
  @objc private func menuToggle() { toggle() }
  @objc private func menuShowAll() { reveal == .all ? set(.shown) : showAll() }
- @objc private func menuSettings() { Studio.shared.showSettings() }
+ @objc private func menuSettings() { Studio.shared.showSettings(.menubar) }
  @objc private func menuFind() { MenuBarFinder.shared.open() }
 
  private func explain(_ text: String) {
@@ -413,11 +413,9 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
  }
 }
 
-// The Menu Bar section of Settings.
+// The Menu Bar tab of Settings.
 struct MenuBarSettings: View {
  @ObservedObject var bar = MenuBarManager.shared
- @State private var atLogin = MenuBarManager.shared.opensAtLogin
- @State private var loginProblem: String?
  @State private var spacing = MenuBarSpacing.current
  @State private var spacingChanged = false
  var body: some View {
@@ -430,13 +428,21 @@ struct MenuBarSettings: View {
     Toggle("Always-Hidden Section", isOn: $bar.preferences.alwaysHidden)
     Toggle("Show Dividers", isOn: $bar.preferences.dividers)
    }
-   Picker("Icon Spacing", selection: Binding(get: { spacing }, set: { choice in if let choice, choice != spacing { choice.apply(); spacing = MenuBarSpacing.current; spacingChanged = true } })) {
+  } header: { Text("Hidden Items") } footer: {
+   footnote([bar.preferences.enabled ? "Click the arrow in the menu bar to hide or show the items to the left of the divider. Hold Command and drag an icon, or the divider, to choose what is hidden." + (bar.preferences.alwaysHidden ? " Items left of the dashed divider only appear when you Option-click the arrow." : "") : "Adds an arrow to the menu bar that tucks away the icons you rarely need.", bar.notice].compactMap { $0 }.joined(separator: " "))
+  }
+  Section {
+   Picker("Spacing", selection: Binding(get: { spacing }, set: { choice in if let choice, choice != spacing { choice.apply(); spacing = MenuBarSpacing.current; spacingChanged = true } })) {
     ForEach(MenuBarSpacing.allCases) { Text($0.rawValue).tag(Optional($0)) }
     if spacing == nil { Text("Custom").tag(MenuBarSpacing?.none) }
    }
-   Toggle("Open Snapline at Login", isOn: Binding(get: { atLogin }, set: { on in loginProblem = bar.setOpensAtLogin(on); atLogin = bar.opensAtLogin }))
-  } header: { Text("Menu Bar") } footer: {
-   footnote([bar.preferences.enabled ? "Click the arrow in the menu bar to hide or show the items to the left of the divider. Hold Command and drag an icon, or the divider, to choose what is hidden." + (bar.preferences.alwaysHidden ? " Items left of the dashed divider only appear when you Option-click the arrow." : "") : "Adds an arrow to the menu bar that tucks away the icons you rarely need.", spacingChanged ? "The new icon spacing shows in each app the next time it opens. Log out and back in to apply it everywhere." : nil, bar.notice, loginProblem].compactMap { $0 }.joined(separator: " "))
+  } header: { Text("Icons") } footer: {
+   footnote("The gap between all icons in the menu bar, for every app." + (spacingChanged ? " The new spacing shows in each app the next time it opens. Log out and back in to apply it everywhere." : ""))
+  }
+  Section {
+   LabeledContent("Find a Menu Bar Item") { Button("Open…") { MenuBarFinder.shared.open() } }
+  } header: { Text("Search") } footer: {
+   footnote("Lists every menu bar item, hidden ones included, and opens the one you pick. Give it a shortcut in the Shortcuts tab.")
   }
  }
 }

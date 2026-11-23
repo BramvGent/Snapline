@@ -7,7 +7,7 @@ Snapline is a tool people open dozens of times a day to capture, mark up and sen
 - Standard parts first. The window is a split view with a system sidebar and a unified toolbar. Buttons, pickers, switches, sliders, the search field and the settings form are the stock controls, unstyled.
 - The system decides the look. Colors are semantic (label, secondary label, separator, window background), so the app follows light and dark mode, increased contrast and the accent color chosen in System Settings. There is no brand color.
 - The capture is the only thing with weight. It sits on a recessed stage with a hairline edge and a soft shadow. Everything else is flat.
-- Accent means one of two things: "this is the default action" (Capture Area on the empty stage, Copy in quick markup, Done in Settings) or "this is the current selection" (active tool, selected capture, selected mark, a shortcut being recorded).
+- Accent means one of two things: "this is the default action" (Capture Area on the empty stage, Copy in quick markup) or "this is the current selection" (active tool, selected capture, selected mark, a shortcut being recorded).
 
 ## Layout
 
@@ -22,7 +22,7 @@ Snapline is a tool people open dozens of times a day to capture, mark up and sen
 - Inspector: color, line width, the selected mark, the capture timer, then Copy Text and Pin Above Windows. After a save it also shows where the file went. The toolbar button on the far right hides it.
 - Status line: the last result on the left, a one-line hint for the active tool on the right.
 - All Captures: a grid of thumbnails with editable names, like a Finder icon view.
-- Settings: a grouped form in a sheet, laid out like a pane of System Settings.
+- Settings: a window of its own with the categories across the top as toolbar tabs (General, Capture, Menu Bar, Shortcuts), the standard macOS settings window. Each tab is a grouped form, and the window takes the height of the open tab. It opens from the sidebar, the menu bar menus and Command-comma, and stays open beside the editor.
 
 In the menu bar, next to the viewfinder icon, sit the parts that hide other icons: a chevron that points the way the icons will move, a solid hairline divider, and a dashed one for the always-hidden section. All three are template images, so they follow the menu bar's own color. A divider that is pushed wide draws nothing.
 
@@ -51,7 +51,7 @@ San Francisco throughout, at the sizes the system text styles give. Buttons, men
     .build/debug/Snapline --screenshot shots/now.png
     .build/debug/Snapline --demo --screenshot shots/editor.png
     .build/debug/Snapline --demo --history --screenshot shots/history.png
-    .build/debug/Snapline --demo --settings --screenshot shots/settings.png
+    .build/debug/Snapline --demo --settings --tab capture --screenshot shots/settings.png
     .build/debug/Snapline --demo --markup --screenshot shots/markup.png
     .build/debug/Snapline --demo --thumbnail --screenshot shots/thumbnail.png
 
