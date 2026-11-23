@@ -32,6 +32,9 @@ struct CaptureShortcut: Codable, Equatable {
  var flags: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: modifiers) }
  var label: String { (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "") + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "") + key.uppercased() }
  static let defaults: [String: CaptureShortcut] = ["Area": .init(key: "2", code: 19, modifiers: NSEvent.ModifierFlags([.command,.shift]).rawValue), "Window": .init(key: "3", code: 20, modifiers: NSEvent.ModifierFlags([.command,.shift]).rawValue), "Fullscreen": .init(key: "4", code: 21, modifiers: NSEvent.ModifierFlags([.command,.shift]).rawValue)]
+ // Everything a global shortcut can do. The captures have defaults; showing and hiding menu bar items has none until you record one.
+ static let actions = ["Area", "Window", "Fullscreen", "MenuBar", "FindItem"]
+ static func title(_ action: String) -> String { action == "MenuBar" ? "Show or Hide Menu Bar Items" : action == "FindItem" ? "Find a Menu Bar Item" : "Capture \(action == "Fullscreen" ? "Screen" : action)" }
  private static let recordableCharacters = CharacterSet.alphanumerics.union(.punctuationCharacters).union(.symbols)
 
  static func recorded(from event: NSEvent, flags: NSEvent.ModifierFlags) -> CaptureShortcut? {
@@ -63,7 +66,7 @@ final class GlobalShortcuts {
  func register(_ shortcuts: [String: CaptureShortcut]) -> [String] {
   clear()
   var failures: [String] = []
-  for (index, action) in ["Area", "Window", "Fullscreen"].enumerated() {
+  for (index, action) in CaptureShortcut.actions.enumerated() {
    guard let shortcut = shortcuts[action] else { continue }
    var modifiers: UInt32 = 0
    if shortcut.flags.contains(.command) { modifiers |= UInt32(cmdKey) }
@@ -219,38 +222,51 @@ final class GlobalShortcuts {
    if saved.quickMarkup == nil { for mode in ["Area","Window"] where saved.modes[mode]?.destination == "Thumbnail" { saved.modes[mode]?.destination = "Markup" }; saved.quickMarkup = true }
    workflow = saved
   }
-  if let data = UserDefaults.standard.data(forKey: "captureShortcuts"), let saved = try? JSONDecoder().decode([String: CaptureShortcut].self, from: data), Set(saved.keys) == Set(CaptureShortcut.defaults.keys) { shortcuts = saved }
+  if let data = UserDefaults.standard.data(forKey: "captureShortcuts"), let saved = try? JSONDecoder().decode([String: CaptureShortcut].self, from: data), Set(saved.keys).isSuperset(of: CaptureShortcut.defaults.keys), Set(saved.keys).isSubset(of: CaptureShortcut.actions) { shortcuts = saved }
  }
  func persistShortcuts() { if let data = try? JSONEncoder().encode(shortcuts) { UserDefaults.standard.set(data, forKey: "captureShortcuts") } }
  func updateShortcuts(_ proposed: [String: CaptureShortcut]) -> Bool {
   let failed = globalShortcuts.register(proposed)
   guard failed.isEmpty else {
    _ = globalShortcuts.register(shortcuts)
-   shortcutMessage = "Shortcut unavailable for \(failed.joined(separator: ", ")). Choose a combination not used by another app."
+   shortcutMessage = "Shortcut unavailable for \(failed.map(CaptureShortcut.title).joined(separator: ", ")). Choose a combination not used by another app."
    return false
   }
   shortcuts = proposed; persistShortcuts(); return true
  }
+ func perform(_ action: String) {
+  switch action {
+  case "MenuBar": MenuBarManager.shared.toggle()
+  case "FindItem": MenuBarFinder.shared.toggle()
+  default: capture(action)
+  }
+ }
+ func showSettings() { NSApp.unhide(nil); editorWindow?.deminiaturize(nil); editorWindow?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); settings = true }
  func installKeyboard() {
   guard keyMonitor == nil else { return }
   globalShortcuts.fire = { [weak self] action in
    Task { @MainActor [weak self] in
     guard let self, self.recording == nil, !(NSApp.isActive && self.settings) else { return }
-    self.capture(action)
+    self.perform(action)
    }
   }
   let failed = globalShortcuts.register(shortcuts)
-  if !failed.isEmpty { shortcutMessage = "Global shortcuts unavailable for \(failed.joined(separator: ", ")). Choose new combinations in Settings."; status = shortcutMessage }
+  if !failed.isEmpty { shortcutMessage = "Global shortcuts unavailable for \(failed.map(CaptureShortcut.title).joined(separator: ", ")). Choose new combinations in Settings."; status = shortcutMessage }
   keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
    guard let self else { return event }
    let flags = event.modifierFlags.intersection([.command,.shift,.option,.control])
    if let action = self.recording {
     if event.keyCode == 53 { self.recording = nil; return nil }
+    // A shortcut without a default can be removed again with Delete.
+    if event.keyCode == 51, flags.isEmpty, CaptureShortcut.defaults[action] == nil {
+     var proposed = self.shortcuts; proposed[action] = nil
+     if self.updateShortcuts(proposed) { self.recording = nil; self.shortcutMessage = "Shortcut removed." }; return nil
+    }
     guard let candidate = CaptureShortcut.recorded(from: event, flags: flags) else {
      self.shortcutMessage = "Use a letter, number, or symbol with Command, Control, or Option."
      return nil
     }
-    if self.shortcuts.contains(where: { $0.key != action && $0.value.code == candidate.code && $0.value.modifiers == candidate.modifiers }) { self.shortcutMessage = "That combination is already assigned to another capture."; return nil }
+    if self.shortcuts.contains(where: { $0.key != action && $0.value.code == candidate.code && $0.value.modifiers == candidate.modifiers }) { self.shortcutMessage = "That combination is already assigned to another shortcut."; return nil }
     let key = candidate.key
     if flags == .command && ["o","v","c","s","z","q","w",","].contains(key) || flags == [.command,.shift] && key == "z" { self.shortcutMessage = "That combination is reserved for a standard app action."; return nil }
     var proposed = self.shortcuts; proposed[action] = candidate
@@ -267,7 +283,7 @@ final class GlobalShortcuts {
      if event.keyCode == 36 || event.keyCode == 76 { self.finishMarkup(copy:true); return nil }
     }
    }
-   if let action = self.shortcuts.first(where: { $0.value.code == event.keyCode && $0.value.modifiers == flags.rawValue })?.key { if !event.isARepeat { self.capture(action) }; return nil }
+   if let action = self.shortcuts.first(where: { $0.value.code == event.keyCode && $0.value.modifiers == flags.rawValue })?.key { if !event.isARepeat { self.perform(action) }; return nil }
    return event
   }
  }
@@ -531,6 +547,8 @@ struct Shortcut: View {
  var text: String
  var body: some View { Text(text).monospacedDigit().foregroundStyle(.tertiary).lineLimit(1).fixedSize() }
 }
+// The small print under a group of settings.
+func footnote(_ text:String)->some View { Text(text).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth:.infinity,alignment:.leading) }
 // The standard empty state: a large symbol, a title, a line of explanation, then whatever actions make sense.
 struct Placeholder<Actions: View>: View {
  var symbol: String
@@ -622,6 +640,7 @@ struct ContentView: View {
    s.commit([Mark(tool:"rectangle",start:CGPoint(x:0.07,y:0.23),end:CGPoint(x:0.84,y:0.39),tint:blue,width:4),Mark(tool:"arrow.up.right",start:CGPoint(x:0.5,y:0.72),end:CGPoint(x:0.35,y:0.43),tint:red,width:5),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.62),end:CGPoint(x:0.14,y:0.62),text:"1",tint:red,note:"Note goes here"),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.74),end:CGPoint(x:0.14,y:0.74),text:"2",tint:red),Mark(tool:"pencil",start:CGPoint(x:0.62,y:0.6),end:CGPoint(x:0.62,y:0.6),points:[CGPoint(x:0.62,y:0.6),CGPoint(x:0.7,y:0.56),CGPoint(x:0.78,y:0.6),CGPoint(x:0.8,y:0.7),CGPoint(x:0.74,y:0.78),CGPoint(x:0.64,y:0.78),CGPoint(x:0.59,y:0.7),CGPoint(x:0.63,y:0.61)],tint:red,width:4)])
    if CommandLine.arguments.contains("--markup"), let id = s.selected { s.showMarkup(id,screen:nil,autoCopy:false,restore:nil) }
    if CommandLine.arguments.contains("--thumbnail"), let shot = s.shots.first { s.showPreview(shot,screen:nil,copied:true) }
+   if CommandLine.arguments.contains("--finder") { MenuBarFinder.shared.open() }
   }; if CommandLine.arguments.contains("--history") { s.section = "History" }; if CommandLine.arguments.contains("--settings") { s.settings = true }; if CommandLine.arguments.contains("--self-test") { selfTest() }; screenshotIfNeeded() }
   .onChange(of:s.settings) { if !$0 { s.recording = nil } }
   .background(Group {
@@ -745,7 +764,6 @@ struct ContentView: View {
  }
 
  // MARK: Settings: a grouped form, the way System Settings lays its panes out.
- func footnote(_ text:String)->some View { Text(text).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth:.infinity,alignment:.leading) }
  var settings: some View {
   VStack(spacing:0) {
    Form {
@@ -765,11 +783,12 @@ struct ContentView: View {
      Picker("Size",selection:$s.workflow.thumbnailWidth) { Text("Small").tag(220);Text("Medium").tag(280);Text("Large").tag(360) }
      Toggle("Play Sound",isOn:$s.workflow.sound)
     } header: { Text("Floating Thumbnail") } footer: { footnote("Applies to every capture mode.") }
+    MenuBarSettings()
     Section {
-     ForEach(["Area","Window","Fullscreen"],id:\.self) { action in
-      let title = action == "Fullscreen" ? "Screen" : action, on = s.recording == action
-      LabeledContent("Capture \(title)") {
-       Button { s.recording = action; s.shortcutMessage = "Press a combination for Capture \(title). Escape cancels." } label: { Text(on ? "Type Shortcut" : s.shortcuts[action]?.label ?? "Record Shortcut").monospacedDigit().frame(minWidth:96) }
+     ForEach(CaptureShortcut.actions,id:\.self) { action in
+      let title = CaptureShortcut.title(action), on = s.recording == action
+      LabeledContent(title) {
+       Button { s.recording = action; s.shortcutMessage = "Press a combination for \(title). Escape cancels." + (CaptureShortcut.defaults[action] == nil ? " Delete removes it." : "") } label: { Text(on ? "Type Shortcut" : s.shortcuts[action]?.label ?? "Record Shortcut").monospacedDigit().frame(minWidth:96) }
         .overlay(RoundedRectangle(cornerRadius:6,style:.continuous).strokeBorder(Color.accentColor,lineWidth:on ? 2 : 0))
       }
      }
@@ -1012,7 +1031,7 @@ extension ContentView {
  s.select(first); check(s.marks.count == 1)
  s.remove(first); check(s.shots.count == 1 && s.image != nil)
  s.remove(s.selected!); check(s.image == nil && s.marks.isEmpty && s.redoMarks.isEmpty)
- check(Set(s.shortcuts.values.map { "\($0.code)-\($0.modifiers)" }).count == 3)
+ check(Set(s.shortcuts.values.map { "\($0.code)-\($0.modifiers)" }).count == s.shortcuts.count && Set(CaptureShortcut.defaults.keys).isSubset(of: s.shortcuts.keys))
  s.add(image,name:"Editing checks")
  let rect = Mark(tool:"rectangle",start:CGPoint(x:0.1,y:0.1),end:CGPoint(x:0.7,y:0.7),tint:.systemRed,width:8)
  s.commit([rect]); s.selectedMark = rect.id; s.lineWidth = 12; check(s.marks[0].width == 12)
@@ -1063,16 +1082,32 @@ extension ContentView {
  // macOS also lists TIFF, converted only if an app asks for it; the data we write, and the first type apps see, is PNG.
  check(s.copy(to:board) && board.types?.first == .png && board.data(forType:.png)?.prefix(4) == Data([0x89,0x50,0x4E,0x47]))
  board.releaseGlobally()
+ // Menu bar hiding: a divider is only pushed wide while the arrow stays to its right, so the arrow can never be hidden with the rest.
+ let inOrder = MenuBarLayout(arrow:900,divider:870,alwaysHidden:700), arrowLeft = MenuBarLayout(arrow:850,divider:870,alwaysHidden:700), mixedUp = MenuBarLayout(arrow:900,divider:870,alwaysHidden:880)
+ check(inOrder.lengths(for:.hidden,normal:12) == (.hidden,MenuBarLayout.pushed,12) && inOrder.lengths(for:.shown,normal:12) == (.shown,12,MenuBarLayout.pushed) && inOrder.lengths(for:.all,normal:12) == (.all,12,12))
+ check(arrowLeft.lengths(for:.hidden,normal:12) == (.shown,12,12) && mixedUp.lengths(for:.hidden,normal:12).reveal == .hidden && mixedUp.lengths(for:.shown,normal:12) == (.shown,12,12))
+ check(MenuBarLayout().lengths(for:.hidden,normal:12) == (.shown,12,12) && MenuBarLayout(arrow:900,divider:870).lengths(for:.shown,normal:12) == (.shown,12,12))
+ // Preferences saved before a setting existed still load, with the new setting at its default.
+ let olderPreferences = try? JSONDecoder().decode(MenuBarPreferences.self,from:Data(#"{"enabled":false,"delay":30}"#.utf8))
+ check(olderPreferences?.enabled == false && olderPreferences?.delay == 30 && olderPreferences?.dividers == true && olderPreferences?.alwaysHidden == false && olderPreferences?.hover == false)
+ // Icon spacing: the three choices map to the system values and back; anything else on the Mac counts as custom.
+ check(MenuBarSpacing.matching(spacing:nil,padding:nil) == .standard && MenuBarSpacing.matching(spacing:10,padding:6) == .small && MenuBarSpacing.matching(spacing:6,padding:4) == .tiny && MenuBarSpacing.matching(spacing:12,padding:8) == nil)
+ check(CaptureShortcut.defaults["MenuBar"] == nil && CaptureShortcut.defaults["FindItem"] == nil && CaptureShortcut.actions.count == 5 && CaptureShortcut.title("Fullscreen") == "Capture Screen")
+ // The finder: which side of the dividers an item is on, and what it is called.
+ let spot = CGRect(x:-3700,y:0,width:40,height:24)
+ check(MenuBarScanner.place(spot,divider:-3460,alwaysHidden:nil) == .hidden && MenuBarScanner.place(spot,divider:-3460,alwaysHidden:-3600) == .alwaysHidden && MenuBarScanner.place(CGRect(x:1700,y:0,width:30,height:24),divider:1500,alwaysHidden:1300) == .visible && MenuBarScanner.place(spot,divider:nil,alwaysHidden:nil) == .visible)
+ check(MenuBarScanner.label(app:"Control Center",system:true,description:"Battery",title:"") == ("Battery","macOS") && MenuBarScanner.label(app:"Google Drive",system:false,description:"Google Drive",title:"") == ("Google Drive","") && MenuBarScanner.label(app:"Cotypist",system:false,description:"",title:"59") == ("Cotypist","59"))
  guard failures == 0 else { fflush(stdout); exit(1) }
  print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, counter notes, default capture flow, PNG clipboard")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
+ print("PASS: menu bar hiding order checks, older preferences, icon spacing choices, finder places and names")
  NSApp.terminate(nil)
  }
  func screenshotIfNeeded() {
   let args = CommandLine.arguments
   guard let idx = args.firstIndex(of:"--screenshot"), args.count > idx+1 else { return }
   DispatchQueue.main.asyncAfter(deadline:.now()+2.5) {
-   guard let first = Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
+   guard let first = MenuBarFinder.shared.panel ?? Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
    let target = first.attachedSheet ?? first
    // The frame view rather than the content view, so the title bar and toolbar are part of the picture.
    guard let view = target.contentView?.superview ?? target.contentView, let rep = view.bitmapImageRepForCachingDisplay(in:view.bounds) else { NSApp.terminate(nil); return }
@@ -1092,6 +1127,11 @@ extension NSToolbarItem.Identifier {
  private var statusItem: NSStatusItem?
  private var chrome: AnyCancellable?
  private var headless: Bool { CommandLine.arguments.contains("--screenshot") || CommandLine.arguments.contains("--self-test") }
+ // Started by macOS at login, Snapline goes straight to the menu bar without opening its window.
+ private var launchedAtLogin: Bool {
+  guard let event = NSAppleEventManager.shared().currentAppleEvent, event.eventID == kAEOpenApplication else { return false }
+  return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+ }
  func applicationWillFinishLaunching(_ notification: Notification) {
   // Snapline lives in the menu bar: no Dock icon and no entry in the app switcher.
   NSApp.setActivationPolicy(.accessory)
@@ -1132,7 +1172,15 @@ extension NSToolbarItem.Identifier {
   refreshChrome()
   window.center()
   installMainMenu()
-  if CommandLine.arguments.contains("--self-test") { window.orderFront(nil) } else { if !headless { installStatusItem() }; showWorkspace() }
+  if CommandLine.arguments.contains("--menubar-check") { MenuBarManager.shared.runCheck(); return }
+  if CommandLine.arguments.contains("--menubar-items") { MenuBarFinder.shared.runListing(); return }
+  if CommandLine.arguments.contains("--self-test") { window.orderFront(nil); return }
+  if headless { showWorkspace(); return }
+  installStatusItem()
+  MenuBarManager.shared.start()
+  // Shortcuts are set up here as well as by the window, so they work when the window has never been opened.
+  studio.installKeyboard()
+  if !launchedAtLogin { showWorkspace() }
  }
  private func host<V: View>(_ view: V) -> NSViewController {
   let controller = NSHostingController(rootView: view)
@@ -1256,6 +1304,16 @@ extension NSToolbarItem.Identifier {
    menu.addItem(item)
   }
   menu.addItem(.separator())
+  let bar = MenuBarManager.shared
+  if bar.preferences.enabled {
+   let item = NSMenuItem(title:bar.isHidden ? "Show Hidden Menu Bar Items" : "Hide Menu Bar Items",action:#selector(toggleMenuBarItems),keyEquivalent:"")
+   item.target = self
+   if let shortcut = studio.shortcuts["MenuBar"] { item.keyEquivalent = shortcut.key; item.keyEquivalentModifierMask = shortcut.flags }
+   menu.addItem(item)
+  }
+  let find = NSMenuItem(title:"Find a Menu Bar Item…",action:#selector(findMenuBarItem),keyEquivalent:""); find.target = self
+  if let shortcut = studio.shortcuts["FindItem"] { find.keyEquivalent = shortcut.key; find.keyEquivalentModifierMask = shortcut.flags }
+  menu.addItem(find); menu.addItem(.separator())
   let open = NSMenuItem(title:"Open Snapline",action:#selector(openWorkspace),keyEquivalent:""); open.target = self; menu.addItem(open)
   let image = NSMenuItem(title:"Open Image…",action:#selector(openImage),keyEquivalent:""); image.target = self; menu.addItem(image)
   let settings = NSMenuItem(title:"Settings…",action:#selector(openSettings),keyEquivalent:""); settings.target = self; menu.addItem(settings)
@@ -1263,6 +1321,8 @@ extension NSToolbarItem.Identifier {
   menu.addItem(withTitle:"Quit Snapline",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
  }
  @objc private func captureFromMenu(_ sender: NSMenuItem) { if let mode = sender.representedObject as? String { Studio.shared.capture(mode) } }
+ @objc private func toggleMenuBarItems() { MenuBarManager.shared.toggle() }
+ @objc private func findMenuBarItem() { MenuBarFinder.shared.open() }
  @objc private func openWorkspace() { showWorkspace() }
  @objc private func openImage() { showWorkspace(); Studio.shared.open() }
  @objc private func openSettings() { showWorkspace(); Studio.shared.settings = true }

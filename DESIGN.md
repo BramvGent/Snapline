@@ -24,6 +24,8 @@ Snapline is a tool people open dozens of times a day to capture, mark up and sen
 - All Captures: a grid of thumbnails with editable names, like a Finder icon view.
 - Settings: a grouped form in a sheet, laid out like a pane of System Settings.
 
+In the menu bar, next to the viewfinder icon, sit the parts that hide other icons: a chevron that points the way the icons will move, a solid hairline divider, and a dashed one for the always-hidden section. All three are template images, so they follow the menu bar's own color. A divider that is pushed wide draws nothing.
+
 Quick markup and the floating thumbnail are always dark, like the system's own screenshot controls, because they sit on top of whatever is on screen rather than inside a window.
 
 ## Tokens
