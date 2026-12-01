@@ -140,6 +140,9 @@ struct SettingsPane: View {
 
 // Opening at login, and the two permissions Snapline can use, with where each stands.
 struct GeneralSettings: View {
+ @ObservedObject private var studio = Studio.shared
+ @State private var confirmClear = false
+ @State private var confirmUntilQuit = false
  @State private var atLogin = MenuBarManager.shared.opensAtLogin
  @State private var loginProblem: String?
  @State private var screenRecording = CGPreflightScreenCaptureAccess()
@@ -148,6 +151,25 @@ struct GeneralSettings: View {
   Section {
    Toggle("Open Snapline at Login", isOn: Binding(get: { atLogin }, set: { on in loginProblem = MenuBarManager.shared.setOpensAtLogin(on); atLogin = MenuBarManager.shared.opensAtLogin }))
   } header: { Text("Startup") } footer: { footnote(["Started at login, Snapline goes straight to the menu bar without opening a window.", loginProblem].compactMap { $0 }.joined(separator: " ")) }
+  Section {
+   Picker("Keep Captures", selection: Binding(get:{ studio.historyRetention },set:{ retention in
+    if retention == .untilQuit && studio.historyRetention != .untilQuit { confirmUntilQuit = true }
+    else { studio.setHistoryRetention(retention) }
+   })) {
+    ForEach(HistoryRetention.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+   }
+   Button("Clear History…") { confirmClear = true }
+    .alert("Clear Capture History?",isPresented:$confirmClear) {
+     Button("Clear History",role:.destructive) { studio.clearHistory() }
+     Button("Cancel",role:.cancel) {}
+    } message: { Text("This removes all captures and annotations from Snapline history. Exported PNGs stay where you saved them.") }
+  } header: { Text("Capture History") } footer: {
+   footnote("History includes original images and editable annotations. Until Quit keeps new captures in memory.")
+  }
+  .alert("Switch to Until Quit?",isPresented:$confirmUntilQuit) {
+   Button("Clear History and Switch",role:.destructive) { studio.setHistoryRetention(.untilQuit) }
+   Button("Cancel",role:.cancel) {}
+  } message: { Text("This clears existing capture history. New captures are kept in memory until you quit. Exported PNGs stay where you saved them.") }
   Section {
    permission("Screen Recording", allowed: screenRecording) { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!) }
    permission("Accessibility", allowed: accessibility) {

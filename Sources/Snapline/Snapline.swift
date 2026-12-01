@@ -6,8 +6,42 @@ import Vision
 import CoreImage.CIFilterBuiltins
 import Carbon
 
-struct Mark: Identifiable { let id = UUID(); var tool: String; var start: CGPoint; var end: CGPoint; var text: String = "Note"; var points: [CGPoint] = []; var tint: NSColor = .systemPurple; var width: CGFloat = 4; var note: String = "" }
-struct Shot: Identifiable { let id = UUID(); var image: NSImage; var name: String; var date = Date(); var marks: [Mark] = []; var redo: [[Mark]] = []; var undo: [[Mark]] = []; var savedURL: URL? }
+struct Mark: Identifiable, Equatable { let id: UUID; var tool: String; var start: CGPoint; var end: CGPoint; var text: String = "Note"; var points: [CGPoint] = []; var tint: NSColor = .systemPurple; var width: CGFloat = 4; var note: String = ""; init(id: UUID = UUID(), tool: String, start: CGPoint, end: CGPoint, text: String = "Note", points: [CGPoint] = [], tint: NSColor = .systemPurple, width: CGFloat = 4, note: String = "") {
+ self.id = id; self.tool = tool; self.start = start; self.end = end; self.text = text; self.points = points; self.tint = tint; self.width = width; self.note = note
+} }
+struct Shot: Identifiable {
+ let id: UUID
+ var original: NSImage?
+ var directory: URL?
+ var size: CGSize
+ var name: String
+ var date = Date()
+ var marks: [Mark] = []
+ var redo: [[Mark]] = []
+ var undo: [[Mark]] = []
+ var savedURL: URL?
+
+ init(id: UUID = UUID(), image: NSImage?, directory: URL? = nil, size: CGSize? = nil, name: String, date: Date = Date(), marks: [Mark] = [], savedURL: URL? = nil) {
+  self.id = id; original = image; self.directory = directory; self.size = size ?? image?.size ?? .zero
+  self.name = name; self.date = date; self.marks = marks; self.savedURL = savedURL
+ }
+
+ // Hold only the most recently opened original and a bounded set of previews.
+ private static let originals: NSCache<NSURL,NSImage> = { let cache = NSCache<NSURL,NSImage>(); cache.countLimit = 1; return cache }()
+ private static let previews: NSCache<NSURL,NSImage> = { let cache = NSCache<NSURL,NSImage>(); cache.countLimit = 80; return cache }()
+ private func load(_ file: String, cache: NSCache<NSURL,NSImage>) -> NSImage? {
+  guard let url = directory?.appendingPathComponent(file) else { return original }
+  if let image = cache.object(forKey:url as NSURL) { return image }
+  guard let image = NSImage(contentsOf:url) else { return nil }
+  if file == "original.png" { image.size = size }
+  cache.setObject(image,forKey:url as NSURL)
+  return image
+ }
+ var image: NSImage? { load("original.png",cache:Self.originals) }
+ var thumbnail: NSImage { load("thumbnail.png",cache:Self.previews) ?? NSImage(size:NSSize(width:40,height:28)) }
+
+ static func clearImageCaches() { originals.removeAllObjects(); previews.removeAllObjects() }
+}
 struct CapturePreferences: Codable {
  var destination = "Thumbnail"
  var copyAutomatically = true
@@ -86,9 +120,19 @@ final class GlobalShortcuts {
 @MainActor final class Studio: ObservableObject {
  // One studio for the window and the menu bar item, so both act on the same captures.
  static let shared = Studio()
+ let historyStore: HistoryStore? = {
+  guard !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--") }),
+        let support = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first else { return nil }
+  return HistoryStore(root:support.appendingPathComponent("Snapline/History",isDirectory:true))
+ }()
+ @Published var historyRetention = HistoryRetention(rawValue:UserDefaults.standard.string(forKey:"historyRetention") ?? "") ?? .week
+ var historyPending: [UUID:Shot] = [:]
+ var historyDebounce: DispatchWorkItem?
+ var historyRevision = 0
+ var historyExpiry: Timer?
  @Published var shots: [Shot] = []
  @Published var selected: UUID?
- @Published var marks: [Mark] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].marks = marks } } }
+ @Published var marks: [Mark] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}), shots[i].marks != marks { shots[i].marks = marks; historyChanged(shots[i]) } } }
  @Published var redoMarks: [[Mark]] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].redo = redoMarks } } }
  @Published var tool = "arrow.up.right"
  @Published var section = "Workspace"
@@ -118,7 +162,7 @@ final class GlobalShortcuts {
   let width = CGFloat(workflow.thumbnailWidth)
   let panel = NSPanel(contentRect: NSRect(x:0,y:0,width:width,height:210), styleMask:[.borderless,.nonactivatingPanel], backing:.buffered, defer:false)
   panel.isReleasedWhenClosed = false; panel.level = .floating; panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]; panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = true
-  panel.contentView = NSHostingView(rootView: CapturePreview(image:shot.image, copied:copied, edit:{ [weak self] in self?.showEditor(shot.id) }, copy:{ [weak self] in self?.select(shot.id); return self?.copy() ?? false }, save:{ [weak self] in self?.showEditor(shot.id); self?.save() }, dismiss:{ [weak self] in self?.dismissPreview() }))
+  panel.contentView = NSHostingView(rootView: CapturePreview(image:shot.image ?? shot.thumbnail, copied:copied, edit:{ [weak self] in self?.showEditor(shot.id) }, copy:{ [weak self] in self?.select(shot.id); return self?.copy() ?? false }, save:{ [weak self] in self?.showEditor(shot.id); self?.save() }, dismiss:{ [weak self] in self?.dismissPreview() }))
   let frame = (screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:1200,height:800)
   panel.setFrameOrigin(NSPoint(x:workflow.corner.contains("right") ? frame.maxX-width-20 : frame.minX+20, y:workflow.corner.contains("Top") ? frame.maxY-230 : frame.minY+20))
   preview = panel; panel.orderFrontRegardless()
@@ -295,10 +339,10 @@ final class GlobalShortcuts {
   }
  }
  func nameBinding(_ id: UUID) -> Binding<String> {
-  Binding(get:{ self.shots.first(where:{$0.id == id})?.name ?? "" },set:{ name in if let i = self.shots.firstIndex(where:{$0.id == id}) { self.shots[i].name = name } })
+  Binding(get:{ self.shots.first(where:{$0.id == id})?.name ?? "" },set:{ name in if let i = self.shots.firstIndex(where:{$0.id == id}) { self.shots[i].name = name; self.historyChanged(self.shots[i]) } })
  }
  func select(_ id: UUID) { finishNote(); guard let shot = shots.first(where: {$0.id == id}) else { return }; selected = id; marks = shot.marks; redoMarks = shot.redo; undoStates = shot.undo; selectedMark = nil; section = "Workspace" }
- func remove(_ id: UUID) { finishNote(); shots.removeAll {$0.id == id}; if selected == id { selected = nil; marks = []; redoMarks = []; if let next = shots.first { select(next.id) } }; status = "Capture removed from this session" }
+ func remove(_ id: UUID) { finishNote(); shots.removeAll {$0.id == id}; deleteFromHistory(id); if selected == id { selected = nil; marks = []; redoMarks = []; if let next = shots.first { select(next.id) } }; status = "Capture removed from history" }
  // While you type in a field (search, a capture name, a note), Command-V pastes text there instead of adding an image.
  func paste() { if let field = NSApp.keyWindow?.firstResponder as? NSTextView { field.paste(nil); return }; guard let im = NSImage(pasteboard: .general) else { status = "No image on the clipboard"; return }; add(im, name: "Clipboard image") }
  func undo() { if let previous = undoStates.popLast() { redoMarks.append(marks); marks = previous; selectedMark = nil; lastStyleEdit = nil } }
@@ -309,7 +353,7 @@ final class GlobalShortcuts {
  @Published var capturing = false
  var pins: [NSWindow] = []
  func load(_ url: URL) { guard let image = NSImage(contentsOf: url) else { status = "This file could not be opened"; return }; add(image, name: url.deletingPathExtension().lastPathComponent) }
- func add(_ image: NSImage, name: String) { finishNote(); let s = Shot(image: image, name: name); shots.insert(s, at: 0); selected = s.id; marks = []; redoMarks = []; undoStates = []; selectedMark = nil; section = "Workspace"; status = "Capture ready. Kept until you quit." }
+ func add(_ image: NSImage, name: String) { finishNote(); let s = Shot(image: image, name: name); shots.insert(s, at: 0); selected = s.id; marks = []; redoMarks = []; undoStates = []; selectedMark = nil; section = "Workspace"; historyChanged(s); status = "Capture ready." }
  func open() { let p = NSOpenPanel(); p.allowedContentTypes = [.png,.jpeg,.heic,.tiff]; if p.runModal() == .OK, let url = p.url { load(url) } }
  // Without Screen Recording permission, macOS still lets screencapture "succeed" but returns only the wallpaper.
  // macOS applies a new grant only after a relaunch, so this check stays false until Snapline is reopened.
@@ -361,7 +405,7 @@ final class GlobalShortcuts {
     }
     else {
      if wasActive { NSApp.deactivate() } else { previousApp?.activate(options:[]) }
-     self.status = copied ? "Copied to clipboard. Click the thumbnail to edit." : "Capture added to this session"
+     self.status = copied ? "Copied to clipboard. Click the thumbnail to edit." : "Capture added to history"
      if preferences.destination == "Thumbnail", let shot = self.shots.first { self.showPreview(shot,screen:screen,copied:copied) }
     }
    } else {
@@ -536,17 +580,17 @@ final class GlobalShortcuts {
  static func textFont(_ m: Mark) -> NSFont { NSFont.boldSystemFont(ofSize:max(14,m.width*5)) }
  // PNG keeps text and UI edges sharp and is what chat apps like Discord and Slack expect. The bitmap's point size is kept,
  // so Retina captures carry 144 dpi and paste at their on-screen size in apps that read it.
- static func pngData(_ im: NSImage) -> Data? {
+ nonisolated static func pngData(_ im: NSImage) -> Data? {
   let rep = (im.representations.first as? NSBitmapImageRep) ?? im.tiffRepresentation.flatMap { NSBitmapImageRep(data:$0) }
   return rep?.representation(using:.png,properties:[:])
  }
- func save() { guard let im = flattened(),let data = Studio.pngData(im) else {return}; let p = NSSavePanel();p.allowedContentTypes = [.png];p.nameFieldStringValue = "Snapline-\(Int(Date().timeIntervalSince1970)).png"; if p.runModal() == .OK,let url=p.url { do {try data.write(to:url); if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].savedURL = url }; status="Saved to \(url.path)"} catch {status=error.localizedDescription} } }
+ func save() { guard let im = flattened(),let data = Studio.pngData(im) else {return}; let p = NSSavePanel();p.allowedContentTypes = [.png];p.nameFieldStringValue = "Snapline-\(Int(Date().timeIntervalSince1970)).png"; if p.runModal() == .OK,let url=p.url { do {try data.write(to:url); if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].savedURL = url; historyChanged(shots[i]) }; status="Saved to \(url.path)"} catch {status=error.localizedDescription} } }
  // The clipboard gets PNG data only. Writing the NSImage put an uncompressed TIFF there, often tens of MB for a Retina capture, which chat apps then had to convert.
  @discardableResult func copy(to pasteboard: NSPasteboard = .general) -> Bool {
   guard let im = flattened(), let png = Studio.pngData(im) else { return false }
   pasteboard.clearContents()
   let success = pasteboard.setData(png,forType:.png)
-  status = success ? "Copied to clipboard as PNG" : "Clipboard unavailable. Your capture is still in this session."
+  status = success ? "Copied to clipboard as PNG" : "Clipboard unavailable. Your capture is still in history."
   return success
  }
  func pin() { guard let im=flattened() else{return};let w=NSWindow(contentRect:NSRect(x:100,y:100,width:480,height:320),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false);w.title="Pinned capture";w.level = .floating; let view=NSImageView();view.image=im;view.imageScaling = .scaleProportionallyUpOrDown;w.contentView=view;w.isReleasedWhenClosed=false;w.makeKeyAndOrderFront(nil);pins.append(w);status="Pinned above other windows" }
@@ -626,7 +670,7 @@ struct SwatchGrid: View {
  }
 }
 
-// MARK: Sidebar: every capture from this session, with All Captures above them.
+// MARK: Sidebar: capture history, with All Captures above it.
 struct SidebarView: View {
  @ObservedObject var s: Studio
  @State private var renaming: UUID?
@@ -636,7 +680,7 @@ struct SidebarView: View {
    if pick == "all" { s.finishNote(); s.section = "History" } else if let id = pick.flatMap({ UUID(uuidString:$0) }) { s.select(id) }
   })) {
    Label("All Captures",systemImage:"square.grid.2x2").badge(s.shots.count).tag("all")
-   Section("This Session") {
+   Section("History") {
     if s.shots.isEmpty { Text("No captures yet").foregroundStyle(.secondary) }
     ForEach(s.shots) { row($0).tag($0.id.uuidString) }
    }
@@ -652,7 +696,7 @@ struct SidebarView: View {
  }
  func row(_ shot: Shot) -> some View {
   HStack(spacing:8) {
-   Image(nsImage:shot.image).resizable().interpolation(.high).aspectRatio(contentMode:.fit).frame(width:40,height:28).background(Color.primary.opacity(0.06))
+   Image(nsImage:shot.thumbnail).resizable().interpolation(.high).aspectRatio(contentMode:.fit).frame(width:40,height:28).background(Color.primary.opacity(0.06))
     .clipShape(RoundedRectangle(cornerRadius:4,style:.continuous)).overlay(RoundedRectangle(cornerRadius:4,style:.continuous).strokeBorder(Color.primary.opacity(0.14),lineWidth:0.5))
    VStack(alignment:.leading,spacing:1) {
     if renaming == shot.id { TextField("Name",text:s.nameBinding(shot.id)).textFieldStyle(.plain).focused($nameFocused).onSubmit { renaming = nil }.onExitCommand { renaming = nil } }
@@ -660,7 +704,7 @@ struct SidebarView: View {
     Text(shot.date,style:.time).font(.caption).foregroundStyle(.secondary)
    }
    Spacer(minLength:0)
-   if shot.savedURL == nil { Circle().fill(Color.orange).frame(width:6,height:6).help("Not saved yet").accessibilityLabel("Not saved") }
+   if shot.savedURL == nil { Circle().fill(Color.orange).frame(width:6,height:6).help("No PNG exported").accessibilityLabel("No PNG exported") }
   }.padding(.vertical,2)
   .contextMenu {
    Button("Rename") { renaming = shot.id; DispatchQueue.main.async { nameFocused = true } }
@@ -787,7 +831,7 @@ struct ContentView: View {
    } else {
     ScrollView {
      LazyVGrid(columns:[GridItem(.adaptive(minimum:200),spacing:20)],spacing:24) { ForEach(shown) { historyCard($0) } }.padding(24)
-     Text("Captures are kept until you quit Snapline. Save one to keep it.").font(.system(size:11)).foregroundStyle(.secondary).padding(.bottom,20)
+     Text(s.historyRetention == .untilQuit ? "Captures in history are cleared when you quit." : "Choose how long captures stay in Settings > General.").font(.system(size:11)).foregroundStyle(.secondary).padding(.bottom,20)
     }
    }
   }.frame(maxWidth:.infinity,maxHeight:.infinity).background(fieldBackground)
@@ -796,13 +840,13 @@ struct ContentView: View {
   let on = shot.id == s.selected
   return VStack(alignment:.leading,spacing:8) {
    Button { s.select(shot.id) } label: {
-    Image(nsImage:shot.image).resizable().interpolation(.high).aspectRatio(contentMode:.fit).shadow(color:.black.opacity(0.18),radius:3,y:1).padding(12).frame(height:150).frame(maxWidth:.infinity)
+    Image(nsImage:shot.thumbnail).resizable().interpolation(.high).aspectRatio(contentMode:.fit).shadow(color:.black.opacity(0.18),radius:3,y:1).padding(12).frame(height:150).frame(maxWidth:.infinity)
      .background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:10,style:.continuous))
      .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(on ? Color.accentColor : Color.clear,lineWidth:3)).contentShape(Rectangle())
    }.buttonStyle(.plain).help("Open in the editor")
    VStack(alignment:.leading,spacing:2) {
     TextField("Name",text:s.nameBinding(shot.id)).textFieldStyle(.plain).font(.system(size:13,weight:.medium)).help("Click to rename")
-    (Text(shot.date,style:.time) + Text(verbatim:"  ·  \(Int(shot.image.size.width)) × \(Int(shot.image.size.height))" + (shot.savedURL == nil ? "  ·  Not saved" : ""))).font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+    (Text(shot.date,style:.time) + Text(verbatim:"  ·  \(Int(shot.size.width)) × \(Int(shot.size.height))" + (shot.savedURL == nil ? "  ·  No PNG" : ""))).font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
    }.padding(.horizontal,4)
   }.contextMenu { Button("Delete",role:.destructive){ s.remove(shot.id) } }
  }
@@ -962,7 +1006,7 @@ struct QuickMarkupView: View {
  var header: some View {
   HStack(spacing:8) {
    Text("Markup").fontWeight(.semibold)
-   if let shot = s.shots.first(where:{$0.id == s.selected}) { Text(verbatim:"\(Int(shot.image.size.width)) × \(Int(shot.image.size.height))").monospacedDigit().foregroundStyle(.secondary) }
+   if let shot = s.shots.first(where:{$0.id == s.selected}) { Text(verbatim:"\(Int(shot.size.width)) × \(Int(shot.size.height))").monospacedDigit().foregroundStyle(.secondary) }
    if let t = tools.first(where:{$0.icon == s.tool}) { Text(t.hint).foregroundStyle(.secondary).lineLimit(1) }
   }
   .font(.system(size:12)).padding(.horizontal,14).frame(height:28).background(.regularMaterial,in:Capsule()).overlay(Capsule().strokeBorder(hairline,lineWidth:0.5))
@@ -978,7 +1022,7 @@ struct QuickMarkupView: View {
   DockButton(icon:"macwindow",title:"Open in Editor") { s.editFromMarkup() }
   // The default action sits rightmost, as in any dialog: Return copies, Escape is Done.
   Button("Done") { s.finishMarkup() }
-   .help(s.markupAutoCopy ? "Close; annotations are copied to the clipboard (Escape)" : "Close and keep the capture in this session (Escape)").controlSize(.large).padding(.leading,8)
+   .help(s.markupAutoCopy ? "Close; annotations are copied to the clipboard (Escape)" : "Close and keep the capture in history (Escape)").controlSize(.large).padding(.leading,8)
   Button("Copy") { s.finishMarkup(copy:true) }.buttonStyle(.borderedProminent).controlSize(.large).help("Copy with annotations and close (Return)").padding(.leading,4).padding(.trailing,3)
  }
  var stylePanel: some View {
@@ -1021,6 +1065,7 @@ extension ContentView {
  func check(_ condition: @autoclosure () -> Bool, line: Int = #line) {
   if !condition() { failures += 1; print("FAIL: internal check at line \(line)") }
  }
+ failures += historySelfTest()
  let image = NSImage(size: NSSize(width:100,height:100))
  s.add(image,name:"First"); let first = s.selected!
  s.commit([Mark(tool:"rectangle",start:.zero,end:CGPoint(x:1,y:1))])
@@ -1181,10 +1226,21 @@ extension NSToolbarItem.Identifier {
   // For checking the dark appearance without changing the system setting.
   if CommandLine.arguments.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
  }
+ func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+  let studio = Studio.shared
+  guard let store = studio.historyStore else { return .terminateNow }
+  studio.finishNote()
+  studio.flushHistory()
+  store.queue.async {
+   DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate:true) }
+  }
+  return .terminateLater
+ }
  func applicationDidFinishLaunching(_ notification: Notification) {
   // Own the workspace explicitly so startup never depends on SwiftUI's
   // asynchronous scene creation or a previously restored window position.
   let studio = Studio.shared
+  studio.loadHistory()
   let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 790),
                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                         backing: .buffered, defer: false)
@@ -1240,7 +1296,7 @@ extension NSToolbarItem.Identifier {
   } else if let shot = studio.shots.first(where: { $0.id == studio.selected }) {
    let canvas = studio.canvasSize()
    title = shot.name.isEmpty ? "Untitled" : shot.name
-   subtitle = "\(Int(shot.image.size.width)) × \(Int(shot.image.size.height))" + (canvas == shot.image.size ? "" : " (\(Int(canvas.width)) × \(Int(canvas.height)) with notes)") + (shot.savedURL == nil ? " · Not saved" : " · Saved")
+   subtitle = "\(Int(shot.size.width)) × \(Int(shot.size.height))" + (canvas == shot.size ? "" : " (\(Int(canvas.width)) × \(Int(canvas.height)) with notes)") + (shot.savedURL == nil ? " · No PNG exported" : " · PNG exported")
   }
   if window.title != title { window.title = title }
   if window.subtitle != subtitle { window.subtitle = subtitle }

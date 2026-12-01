@@ -13,10 +13,10 @@ Snapline is a tool people open dozens of times a day to capture, mark up and sen
 
     sidebar (220 to 320)  | toolbar: name, size and saved state | capture, open, copy, save, search, inspector
     All Captures          |-------------------------------------+------------------------------------------
-    This Session          | stage with the floating tool bar    | inspector (250)
+    History          | stage with the floating tool bar    | inspector (250)
     Settings              | status line: result, tool hint      |
 
-- Sidebar: All Captures at the top, then every capture from this session with a thumbnail and the time it was taken. An orange dot marks a capture that only exists in memory. Right-click a capture to rename or delete it. Settings sits at the bottom left, where Notes and Reminders keep their own secondary button.
+- Sidebar: All Captures at the top, then capture history with a thumbnail and the time it was taken. An orange dot marks a capture with no exported PNG. Right-click a capture to rename or delete it. Settings sits at the bottom left, where Notes and Reminders keep their own secondary button.
 - Toolbar: the window title is the capture name and the subtitle its pixel size and saved state. The three capture buttons carry their current shortcut in the tooltip. Typing in the search field switches to All Captures and filters by name.
 - Stage: the capture, with the tool bar floating over the bottom edge on the system material. With nothing open the stage shows the standard empty state: a symbol, a title, one line of explanation and the two ways to start.
 - Inspector: color, line width, the selected mark, the capture timer, then Copy Text and Pin Above Windows. After a save it also shows where the file went. The toolbar button on the far right hides it.
