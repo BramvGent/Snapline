@@ -190,6 +190,8 @@ final class GlobalShortcuts {
  func applyStyle(_ change: (inout Mark) -> Void) {
   guard let id = selectedMark, let i = marks.firstIndex(where:{$0.id == id}) else { return }
   var next = marks; change(&next[i])
+  // Spotlights share one dimmed layer, so changing the width of one sets how dark it is for all of them.
+  if next[i].tool == "flashlight.on.fill" { for j in next.indices where next[j].tool == "flashlight.on.fill" { next[j].width = next[i].width } }
   if let last = lastStyleEdit, last.id == id, Date().timeIntervalSince(last.at) < 1.2, !undoStates.isEmpty { marks = next } else { commit(next) }
   lastStyleEdit = (id, Date())
  }
@@ -418,9 +420,15 @@ final class GlobalShortcuts {
  if layout.panel > 0 { NSColor.white.setFill(); NSRect(origin:.zero,size:canvas).fill() }
  im.draw(in:NSRect(x:0,y:lift,width:size.width,height:size.height))
  NSGraphicsContext.current?.cgContext.saveGState(); NSBezierPath(rect:NSRect(x:0,y:lift,width:size.width,height:size.height)).addClip()
+ let place = { (p: CGPoint) in CGPoint(x:p.x*size.width,y:lift+(1-p.y)*size.height) }
+ let area = { (m: Mark) -> NSRect in let a = place(m.start), b = place(m.end); return NSRect(x:min(a.x,b.x),y:min(a.y,b.y),width:abs(a.x-b.x),height:abs(a.y-b.y)) }
+ // Spotlight dims the capture itself, before any mark, so arrows, text and numbers stay at full strength wherever they are.
+ // All spotlit areas cut holes in one shared dimmed layer, so two of them never darken each other. The newest one sets how dark it is.
+ let spots = marks.filter { $0.tool == "flashlight.on.fill" }.map(area)
+ let shade = marks.last(where:{ $0.tool == "flashlight.on.fill" }).map { Studio.shade($0.width) } ?? 0
+ dim(NSRect(x:0,y:lift,width:size.width,height:size.height),except:spots,alpha:shade)
  for m in marks {
- let a = CGPoint(x:m.start.x*size.width,y:lift+(1-m.start.y)*size.height), b = CGPoint(x:m.end.x*size.width,y:lift+(1-m.end.y)*size.height)
- let r = NSRect(x:min(a.x,b.x),y:min(a.y,b.y),width:abs(a.x-b.x),height:abs(a.y-b.y))
+ let a = place(m.start), b = place(m.end), r = area(m)
  m.tint.setStroke(); m.tint.setFill()
  let path = NSBezierPath(); path.lineWidth = m.width; path.lineCapStyle = .round; path.lineJoinStyle = .round
  switch m.tool {
@@ -449,7 +457,9 @@ final class GlobalShortcuts {
  case "textformat": (m.text as NSString).draw(at:CGPoint(x:a.x,y:a.y-28),withAttributes:[.font:Studio.textFont(m),.foregroundColor:m.tint])
  case "number.circle": badge(m,center:a,diameter:32)
  case "drop.halffull": NSColor.black.setFill(); r.fill()
- case "aqi.medium", "squareshape.split.3x3": obscure(m,in:r,lift:lift,density:density,source:pixels)
+ // Blur and Pixelate redraw from the undimmed capture, so the part of them outside a spotlight is dimmed again.
+ case "aqi.medium", "squareshape.split.3x3": obscure(m,in:r,lift:lift,density:density,source:pixels); dim(r,except:spots,alpha:shade)
+ case "flashlight.on.fill": break
  default:
  path.move(to:a);path.line(to:b)
  if m.tool != "line.diagonal" { let angle = atan2(b.y-a.y,b.x-a.x); let l = max(14,m.width*4); path.move(to:CGPoint(x:b.x-l*cos(angle-0.5),y:b.y-l*sin(angle-0.5)));path.line(to:b);path.line(to:CGPoint(x:b.x-l*cos(angle+0.5),y:b.y-l*sin(angle+0.5))) };path.stroke()
@@ -467,6 +477,16 @@ final class GlobalShortcuts {
  }
  NSGraphicsContext.restoreGraphicsState(); let result = NSImage(size:canvas); result.addRepresentation(bitmap); return result
  }
+ // Darkens part of the capture except the spotlit areas. The holes are cleared inside a transparency layer, so overlapping areas make one clean hole.
+ func dim(_ bounds: NSRect, except holes: [NSRect], alpha: CGFloat) {
+  guard alpha > 0, let cg = NSGraphicsContext.current?.cgContext else { return }
+  cg.saveGState(); cg.clip(to:bounds); cg.beginTransparencyLayer(auxiliaryInfo:nil)
+  cg.setFillColor(NSColor.black.withAlphaComponent(alpha).cgColor); cg.fill(bounds)
+  cg.setBlendMode(.clear); holes.forEach { cg.fill($0) }
+  cg.endTransparencyLayer(); cg.restoreGState()
+ }
+ // Line width (2 to 18) sets the opacity of the black over the rest of the capture, from 0.3 to 0.85. The default of 4 gives about 0.5.
+ static func shade(_ width: CGFloat) -> CGFloat { 0.3+0.55*sqrt(min(1,max(0,(width-2)/16))) }
  // Blur and Pixelate work on the capture's own pixels inside the area, clamped at its edges so nothing from outside bleeds in.
  // Line width sets the strength. The result is flattened into the copied or saved image like any other mark.
  static let effects = CIContext()
@@ -537,6 +557,7 @@ let tools: [(icon: String, title: String, key: String, hint: String)] = [
  ("line.diagonal","Line","l","Drag to draw a straight line"),
  ("rectangle.fill","Fill","f","Drag to cover an area with color"),
  ("highlighter","Highlight","h","Drag over what you want to stand out"),
+ ("flashlight.on.fill","Spotlight","s","Drag around what matters to dim everything else. Line width sets how dark"),
  ("number.circle","Counter","n","Click to place the next number and type its note. Drag a number to move it; click it or its note to edit or delete it"),
  ("pencil","Draw","d","Drag to draw freehand"),
  ("textformat","Text","t","Click where the text should start, then type. Click text with Select to change it"),
@@ -708,7 +729,7 @@ struct ContentView: View {
     Divider()
     group("Selection") {
      Button(role:.destructive) { s.deleteMark() } label: { Label("Delete Mark",systemImage:"trash").frame(maxWidth:.infinity) }.disabled(s.selectedMark == nil).help("Delete the selected mark (⌫)")
-     Text(s.tool == "drop.halffull" ? "Redaction is burned into the copied and saved image. It cannot be recovered from the file." : ["aqi.medium","squareshape.split.3x3"].contains(s.tool) ? "Line width sets the strength. For passwords or personal details, Redact is the only option that cannot be undone by sharpening." : s.selectedMark == nil ? "To change a mark, choose Select and click it." : "Drag the mark to move it. Color and width changes apply right away.")
+     Text(s.tool == "drop.halffull" ? "Redaction is burned into the copied and saved image. It cannot be recovered from the file." : ["aqi.medium","squareshape.split.3x3"].contains(s.tool) ? "Line width sets the strength. For passwords or personal details, Redact is the only option that cannot be undone by sharpening." : s.tool == "flashlight.on.fill" ? "Line width sets how dark the rest of the capture gets. Drag again to light up more areas; other marks stay at full brightness." : s.selectedMark == nil ? "To change a mark, choose Select and click it." : "Drag the mark to move it. Color and width changes apply right away.")
       .font(.system(size:11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
     }
     Divider()
@@ -833,7 +854,10 @@ struct MarkupCanvas: View {
       // A click without a drag on a number reopens its note; a real drag moves the mark.
       if abs(v.translation.width)+abs(v.translation.height) > 3 { var next = s.marks; if let i = next.firstIndex(where: {$0.id == original.id}) { next[i] = d }; s.commit(next) }
       else if editsInline(original) { beginNote(original) }
-     } else { s.commit(s.marks + [d]); s.selectedMark = d.id; if editsInline(d) { beginNote(d) } } }
+     }
+     // A click with Spotlight would dim the whole capture with nothing lit, so it only counts once it is dragged open.
+     else if d.tool == "flashlight.on.fill", abs(d.end.x-d.start.x)*iw < 4 || abs(d.end.y-d.start.y)*ih < 4 {}
+     else { s.commit(s.marks + [d]); s.selectedMark = d.id; if editsInline(d) { beginNote(d) } } }
      draft = nil; drawing = []; moveOriginal = nil
     })
    }.aspectRatio(canvas.width / max(1,canvas.height), contentMode: .fit).overlay(Rectangle().strokeBorder(Color.black.opacity(0.14),lineWidth:0.5)).shadow(color:.black.opacity(0.24),radius:14,y:5)
@@ -1006,6 +1030,13 @@ extension ContentView {
   let outside = (2..<10).map { out.colorAt(x:$0*out.pixelsWide/100,y:out.pixelsHigh/10)!.usingColorSpace(.deviceRGB)!.redComponent }
   check(inside.max()! - inside.min()! < 0.5 && outside.max()! - outside.min()! > 0.9)
  }
+ // Spotlight keeps its areas bright and dims the rest. Overlapping areas stay bright where they meet, a blur outside is dimmed with the capture,
+ // and a mark outside stays at full strength.
+ func brightness(_ im: NSImage, _ x: Int, _ y: Int) -> CGFloat { let rep = NSBitmapImageRep(data:im.tiffRepresentation!)!; return rep.colorAt(x:x*rep.pixelsWide/100,y:y*rep.pixelsHigh/100)!.usingColorSpace(.deviceRGB)!.redComponent }
+ let lit = s.render(base,marks:[Mark(tool:"flashlight.on.fill",start:CGPoint(x:0.2,y:0.2),end:CGPoint(x:0.6,y:0.6)),Mark(tool:"flashlight.on.fill",start:CGPoint(x:0.4,y:0.4),end:CGPoint(x:0.8,y:0.8)),Mark(tool:"aqi.medium",start:CGPoint(x:0.85,y:0),end:CGPoint(x:1,y:0.15)),Mark(tool:"rectangle.fill",start:CGPoint(x:0,y:0.85),end:CGPoint(x:0.15,y:1),tint:.white)])
+ let dimmed = brightness(lit,70,30)
+ check(brightness(lit,30,30) > 0.99 && brightness(lit,50,50) > 0.99 && brightness(lit,70,70) > 0.99 && dimmed < 0.7 && abs(brightness(lit,92,8)-dimmed) < 0.02 && brightness(lit,8,92) > 0.99)
+ check(abs(Studio.shade(2)-0.3) < 0.001 && abs(Studio.shade(4)-0.5) < 0.03 && abs(Studio.shade(18)-0.85) < 0.001)
  check(CapturePreferences().destination == "Thumbnail" && CapturePreferences().copyAutomatically)
  check(CaptureWorkflow().modes["Area"]?.destination == "Markup" && CaptureWorkflow().modes["Window"]?.destination == "Markup" && CaptureWorkflow().modes["Fullscreen"]?.destination == "Thumbnail")
  var counter = Mark(tool:"number.circle",start:CGPoint(x:0.2,y:0.5),end:CGPoint(x:0.2,y:0.5),text:"1",tint:.systemRed)
@@ -1054,7 +1085,7 @@ extension ContentView {
  check(MenuBarScanner.place(spot,divider:-3460,alwaysHidden:nil) == .hidden && MenuBarScanner.place(spot,divider:-3460,alwaysHidden:-3600) == .alwaysHidden && MenuBarScanner.place(CGRect(x:1700,y:0,width:30,height:24),divider:1500,alwaysHidden:1300) == .visible && MenuBarScanner.place(spot,divider:nil,alwaysHidden:nil) == .visible)
  check(MenuBarScanner.label(app:"Control Center",system:true,description:"Battery",title:"") == ("Battery","macOS") && MenuBarScanner.label(app:"Google Drive",system:false,description:"Google Drive",title:"") == ("Google Drive","") && MenuBarScanner.label(app:"Cotypist",system:false,description:"",title:"59") == ("Cotypist","59"))
  guard failures == 0 else { fflush(stdout); exit(1) }
- print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, counter notes, default capture flow, PNG clipboard")
+ print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, spotlight, counter notes, default capture flow, PNG clipboard")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
  print("PASS: menu bar hiding order checks, older preferences, icon spacing choices, finder places and names")
  NSApp.terminate(nil)

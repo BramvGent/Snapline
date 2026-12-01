@@ -2,7 +2,7 @@
 
 First preview release for macOS 13 or later. This build supports Apple silicon Macs.
 
-Capture areas, windows, or the screen from a menu bar app with customizable global shortcuts. Annotate captures with arrows, shapes, text, drawing, highlighters, numbered notes, blur, pixelation, and solid redaction. Copy or save flattened PNGs, pin images, extract text with OCR, and browse the current session's capture history.
+Capture areas, windows, or the screen from a menu bar app with customizable global shortcuts. Annotate captures with arrows, shapes, text, drawing, highlighters, spotlights, numbered notes, blur, pixelation, and solid redaction. Copy or save flattened PNGs, pin images, extract text with OCR, and browse the current session's capture history.
 
 ## Install
 
