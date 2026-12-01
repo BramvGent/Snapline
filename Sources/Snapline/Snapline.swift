@@ -6,7 +6,7 @@ import Vision
 import CoreImage.CIFilterBuiltins
 import Carbon
 
-struct Mark: Identifiable { let id = UUID(); var tool: String; var start: CGPoint; var end: CGPoint; var text: String = "Note"; var points: [CGPoint] = []; var tint: NSColor = .systemPurple; var width: CGFloat = 4; var note: String = "" }
+struct Mark: Identifiable, Equatable { let id = UUID(); var tool: String; var start: CGPoint; var end: CGPoint; var text: String = "Note"; var points: [CGPoint] = []; var tint: NSColor = .systemPurple; var width: CGFloat = 4; var note: String = "" }
 struct Shot: Identifiable { let id = UUID(); var image: NSImage; var name: String; var date = Date(); var marks: [Mark] = []; var redo: [[Mark]] = []; var undo: [[Mark]] = []; var savedURL: URL? }
 struct CapturePreferences: Codable {
  var destination = "Thumbnail"
@@ -108,17 +108,33 @@ final class GlobalShortcuts {
  weak var editorWindow: NSWindow?
  var preview: NSPanel?
  var previewDismissal: DispatchWorkItem?
+ private var thumbnails: [UUID: NSImage] = [:]
+ func thumbnail(_ shot: Shot) -> NSImage {
+  if let image = thumbnails[shot.id] { return image }
+  let size = shot.image.size
+  let scale = min(1,512/max(1,size.width,size.height))
+  guard let source = shot.image.cgImage(forProposedRect:nil,context:nil,hints:nil),
+        let context = CGContext(data:nil,width:max(1,Int(size.width*scale)),height:max(1,Int(size.height*scale)),bitsPerComponent:8,bytesPerRow:0,space:CGColorSpace(name:CGColorSpace.sRGB)!,bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return shot.image }
+  context.interpolationQuality = .high
+  context.draw(source,in:CGRect(x:0,y:0,width:context.width,height:context.height))
+  guard let pixels = context.makeImage() else { return shot.image }
+  let image = NSImage(cgImage:pixels,size:size)
+  thumbnails[shot.id] = image
+  return image
+ }
  func dismissPreview() { previewDismissal?.cancel(); previewDismissal = nil; preview?.orderOut(nil); preview = nil }
  func showEditor(_ id: UUID) {
   dismissPreview(); select(id)
   NSApp.unhide(nil); editorWindow?.deminiaturize(nil); editorWindow?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
  }
- func showPreview(_ shot: Shot, screen: NSScreen?, copied: Bool) {
+ @Published private(set) var autoCopiedShot: UUID?
+ func showPreview(_ shot: Shot, screen: NSScreen?, copied: Bool = false) {
+  if copied { autoCopiedShot = shot.id }
   dismissPreview()
   let width = CGFloat(workflow.thumbnailWidth)
   let panel = NSPanel(contentRect: NSRect(x:0,y:0,width:width,height:210), styleMask:[.borderless,.nonactivatingPanel], backing:.buffered, defer:false)
   panel.isReleasedWhenClosed = false; panel.level = .floating; panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]; panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = true
-  panel.contentView = NSHostingView(rootView: CapturePreview(image:shot.image, copied:copied, edit:{ [weak self] in self?.showEditor(shot.id) }, copy:{ [weak self] in self?.select(shot.id); return self?.copy() ?? false }, save:{ [weak self] in self?.showEditor(shot.id); self?.save() }, dismiss:{ [weak self] in self?.dismissPreview() }))
+  panel.contentView = NSHostingView(rootView: CapturePreview(image:thumbnail(shot), studio:self, captureID:shot.id, edit:{ [weak self] in self?.showEditor(shot.id) }, copy:{ [weak self] done in self?.select(shot.id); self?.copy(completion:done) }, save:{ [weak self] in self?.showEditor(shot.id); self?.save() }, dismiss:{ [weak self] in self?.dismissPreview() }))
   let frame = (screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:1200,height:800)
   panel.setFrameOrigin(NSPoint(x:workflow.corner.contains("right") ? frame.maxX-width-20 : frame.minX+20, y:workflow.corner.contains("Top") ? frame.maxY-230 : frame.minY+20))
   preview = panel; panel.orderFrontRegardless()
@@ -149,10 +165,9 @@ final class GlobalShortcuts {
  func finishMarkup(copy force: Bool = false) {
   guard markup != nil else { return }
   finishNote()
-  let copied = (force || (markupAutoCopy && !marks.isEmpty)) && copy()
+  if force || (markupAutoCopy && !marks.isEmpty) { copy(successMessage:"Copied with annotations") }
   dismissMarkup()
   let restore = markupRestore; markupRestore = nil; restore?()
-  if copied { status = "Copied with annotations" }
  }
  func editFromMarkup() { guard let id = selected else { return }; markupRestore = nil; dismissMarkup(); showEditor(id) }
  func saveFromMarkup() { markupRestore = nil; dismissMarkup(); if let id = selected { showEditor(id) }; save() }
@@ -298,7 +313,7 @@ final class GlobalShortcuts {
   Binding(get:{ self.shots.first(where:{$0.id == id})?.name ?? "" },set:{ name in if let i = self.shots.firstIndex(where:{$0.id == id}) { self.shots[i].name = name } })
  }
  func select(_ id: UUID) { finishNote(); guard let shot = shots.first(where: {$0.id == id}) else { return }; selected = id; marks = shot.marks; redoMarks = shot.redo; undoStates = shot.undo; selectedMark = nil; section = "Workspace" }
- func remove(_ id: UUID) { finishNote(); shots.removeAll {$0.id == id}; if selected == id { selected = nil; marks = []; redoMarks = []; if let next = shots.first { select(next.id) } }; status = "Capture removed from this session" }
+ func remove(_ id: UUID) { finishNote(); thumbnails[id] = nil; if autoCopiedShot == id { autoCopiedShot = nil }; shots.removeAll {$0.id == id}; if selected == id { selected = nil; marks = []; redoMarks = []; if let next = shots.first { select(next.id) } }; status = "Capture removed from this session" }
  // While you type in a field (search, a capture name, a note), Command-V pastes text there instead of adding an image.
  func paste() { if let field = NSApp.keyWindow?.firstResponder as? NSTextView { field.paste(nil); return }; guard let im = NSImage(pasteboard: .general) else { status = "No image on the clipboard"; return }; add(im, name: "Clipboard image") }
  func undo() { if let previous = undoStates.popLast() { redoMarks.append(marks); marks = previous; selectedMark = nil; lastStyleEdit = nil } }
@@ -350,7 +365,10 @@ final class GlobalShortcuts {
    self.capturing = false
    if let image = captured {
     self.add(image, name: "\(mode) capture")
-    let copied = preferences.copyAutomatically && self.copy()
+    if preferences.copyAutomatically {
+     let id = self.selected
+     self.copy { success in if success { self.autoCopiedShot = id } }
+    }
     if self.workflow.sound { NSSound(named:"Pop")?.play() }
     if preferences.destination == "Editor", let id = self.selected { self.showEditor(id) }
     else if preferences.destination == "Markup", let id = self.selected {
@@ -361,8 +379,8 @@ final class GlobalShortcuts {
     }
     else {
      if wasActive { NSApp.deactivate() } else { previousApp?.activate(options:[]) }
-     self.status = copied ? "Copied to clipboard. Click the thumbnail to edit." : "Capture added to this session"
-     if preferences.destination == "Thumbnail", let shot = self.shots.first { self.showPreview(shot,screen:screen,copied:copied) }
+     if !preferences.copyAutomatically { self.status = "Capture added to this session" }
+     if preferences.destination == "Thumbnail", let shot = self.shots.first { self.showPreview(shot,screen:screen) }
     }
    } else {
     windows.forEach { $0.orderFront(nil) }
@@ -406,7 +424,7 @@ final class GlobalShortcuts {
  func flattened() -> NSImage? { finishNote(); return output() }
  func output(extra: Mark? = nil) -> NSImage? {
  guard let im = image else { return nil }
- return render(im, marks: marks.filter { $0.id != extra?.id } + (extra.map { [$0] } ?? []))
+ return render(im, marks: marks.filter { $0.id != extra?.id } + (extra.map { [$0] } ?? []), cache:resources(im))
  }
  // Numbered notes are listed in a white column to the right of the image, so they never cover the capture.
  static let noteStyle: [NSAttributedString.Key: Any] = [.font:NSFont.systemFont(ofSize:17),.foregroundColor:NSColor(calibratedWhite:0.08,alpha:1)]
@@ -421,20 +439,79 @@ final class GlobalShortcuts {
   let needed = rows.reduce(CGFloat(48)) { $0 + $1.height } + CGFloat(rows.count-1)*16
   return NoteLayout(canvas:NSSize(width:size.width+panel,height:max(size.height,needed)),panel:panel,rows:rows)
  }
- func canvasSize(extra: Mark? = nil) -> NSSize {
-  guard let im = image else { return .zero }
-  return noteLayout(im.size,marks:marks.filter { $0.id != extra?.id } + (extra.map { [$0] } ?? [])).canvas
+ private var layoutCache: (size: NSSize, notes: [Mark], layout: NoteLayout)?
+ func cachedLayout(_ size: NSSize, marks: [Mark]) -> NoteLayout {
+  let notes = marks.filter { $0.tool == "number.circle" && !$0.note.isEmpty }
+  if let cache = layoutCache, cache.size == size, cache.notes.count == notes.count,
+     zip(cache.notes,notes).allSatisfy({ $0.note == $1.note && $0.text == $1.text && $0.tint == $1.tint && $0.id == $1.id }) {
+   return cache.layout
+  }
+  let layout = noteLayout(size,marks:notes)
+  layoutCache = (size,notes,layout)
+  return layout
  }
- func render(_ im: NSImage, marks: [Mark]) -> NSImage {
+ func canvasSize() -> NSSize { image.map { cachedLayout($0.size,marks:marks).canvas } ?? .zero }
+ struct EffectKey: Hashable {
+  let tool: String
+  let region: CGRect
+  let strength: Float
+  func hash(into hasher: inout Hasher) {
+   hasher.combine(tool); hasher.combine(region.minX); hasher.combine(region.minY)
+   hasher.combine(region.width); hasher.combine(region.height); hasher.combine(strength)
+  }
+ }
+ final class RenderCache {
+  let image: NSImage
+  let pixels: CGImage?
+  let density: CGFloat
+  let effects = NSCache<EffectKeyBox, CGImage>()
+  var scratch: NSBitmapImageRep?
+  init(_ image: NSImage) {
+   self.image = image
+   pixels = image.cgImage(forProposedRect:nil,context:nil,hints:nil)
+   density = pixels.map { CGFloat($0.width)/max(1,image.size.width) } ?? 1
+   effects.totalCostLimit = 96 * 1024 * 1024
+  }
+ }
+ final class EffectKeyBox: NSObject {
+  let key: EffectKey
+  init(_ key: EffectKey) { self.key = key }
+  override var hash: Int { key.hashValue }
+  override func isEqual(_ object: Any?) -> Bool { (object as? EffectKeyBox)?.key == key }
+ }
+ private var renderCache: RenderCache?
+ func resources(_ image: NSImage) -> RenderCache {
+  if let renderCache, renderCache.image === image { return renderCache }
+  let cache = RenderCache(image); renderCache = cache; return cache
+ }
+ func render(_ im: NSImage, marks: [Mark], cache: RenderCache? = nil) -> NSImage {
+  let bitmap = paint(im,marks:marks,cache:cache)
+  let result = NSImage(size:bitmap.size); result.addRepresentation(bitmap); return result
+ }
+ func paint(_ im: NSImage, marks: [Mark], cache: RenderCache?, tiles: [CGRect] = []) -> NSBitmapImageRep {
  let size = im.size
- let layout = noteLayout(size,marks:marks)
+ let layout = cache == nil ? noteLayout(size,marks:marks) : cachedLayout(size,marks:marks)
  let canvas = layout.canvas
  let lift = canvas.height-size.height
- let pixels = im.cgImage(forProposedRect:nil,context:nil,hints:nil)
- let density = pixels.map { CGFloat($0.width)/max(1,size.width) } ?? 1
- let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:Int((canvas.width*density).rounded()),pixelsHigh:Int((canvas.height*density).rounded()),bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
- bitmap.size = canvas
+ let pixels = cache?.pixels ?? im.cgImage(forProposedRect:nil,context:nil,hints:nil)
+ let density = cache?.density ?? pixels.map { CGFloat($0.width)/max(1,size.width) } ?? 1
+ let width = Int((canvas.width*density).rounded()), height = Int((canvas.height*density).rounded())
+ let bitmap: NSBitmapImageRep
+ if !tiles.isEmpty, let scratch = cache?.scratch, scratch.size == canvas {
+  bitmap = scratch
+ } else {
+  bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:width,pixelsHigh:height,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+  bitmap.size = canvas
+  if !tiles.isEmpty { cache?.scratch = bitmap }
+ }
  NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep:bitmap)
+ if !tiles.isEmpty, let cg = NSGraphicsContext.current?.cgContext {
+  // Keep the full bitmap coordinate system, including for antialiased curves across tile edges.
+  let scale = CGAffineTransform(scaleX:canvas.width/CGFloat(width),y:canvas.height/CGFloat(height))
+  let regions = tiles.map { $0.insetBy(dx:-64,dy:-64).applying(scale) }
+  cg.clip(to:regions)
+  for region in regions { cg.clear(region) }
+ }
  if layout.panel > 0 { NSColor.white.setFill(); NSRect(origin:.zero,size:canvas).fill() }
  im.draw(in:NSRect(x:0,y:lift,width:size.width,height:size.height))
  NSGraphicsContext.current?.cgContext.saveGState(); NSBezierPath(rect:NSRect(x:0,y:lift,width:size.width,height:size.height)).addClip()
@@ -476,7 +553,7 @@ final class GlobalShortcuts {
  case "number.circle": badge(m,center:a,diameter:32)
  case "drop.halffull": NSColor.black.setFill(); r.fill()
  // Blur and Pixelate redraw from the undimmed capture, so the part of them outside a spotlight is dimmed again.
- case "aqi.medium", "squareshape.split.3x3": obscure(m,in:r,lift:lift,density:density,source:pixels); dim(r,except:spots,alpha:shade)
+ case "aqi.medium", "squareshape.split.3x3": obscure(m,in:r,lift:lift,density:density,source:pixels,cache:cache); dim(r,except:spots,alpha:shade)
  case "flashlight.on.fill": break
  default:
  path.move(to:a);path.line(to:b)
@@ -493,7 +570,8 @@ final class GlobalShortcuts {
  top -= row.height+16
  }
  }
- NSGraphicsContext.restoreGraphicsState(); let result = NSImage(size:canvas); result.addRepresentation(bitmap); return result
+ NSGraphicsContext.restoreGraphicsState()
+ return bitmap
  }
  // Darkens part of the capture except the spotlit areas. The holes are cleared inside a transparency layer, so overlapping areas make one clean hole.
  func dim(_ bounds: NSRect, except holes: [NSRect], alpha: CGFloat) {
@@ -508,19 +586,23 @@ final class GlobalShortcuts {
  // Blur and Pixelate work on the capture's own pixels inside the area, clamped at its edges so nothing from outside bleeds in.
  // Line width sets the strength. The result is flattened into the copied or saved image like any other mark.
  static let effects = CIContext()
- func obscure(_ m: Mark, in r: NSRect, lift: CGFloat, density: CGFloat, source: CGImage?) {
+ func obscure(_ m: Mark, in r: NSRect, lift: CGFloat, density: CGFloat, source: CGImage?, cache: RenderCache?) {
   guard let source, r.width >= 1, r.height >= 1 else { return }
   let input = CIImage(cgImage:source)
   let region = CGRect(x:r.minX*density,y:(r.minY-lift)*density,width:r.width*density,height:r.height*density).integral.intersection(input.extent)
   guard !region.isEmpty else { return }
   let strength = Float(max(6,m.width*3)*density)
+  let key = EffectKeyBox(EffectKey(tool:m.tool,region:region,strength:strength))
+  let destination = CGRect(x:region.minX/density,y:lift+region.minY/density,width:region.width/density,height:region.height/density)
+  if let result = cache?.effects.object(forKey:key) { NSGraphicsContext.current?.cgContext.draw(result,in:destination); return }
   let clamped = input.cropped(to:region).clampedToExtent()
   let output: CIImage?
   // Pixellate alone samples one pixel per block, which leaves thin text as scattered dots; blurring first gives each block its average color.
   if m.tool == "squareshape.split.3x3" { let soften = CIFilter.gaussianBlur(); soften.inputImage = clamped; soften.radius = strength/2; let f = CIFilter.pixellate(); f.inputImage = soften.outputImage?.cropped(to:region).clampedToExtent(); f.scale = strength; f.center = region.origin; output = f.outputImage }
   else { let f = CIFilter.gaussianBlur(); f.inputImage = clamped; f.radius = strength; output = f.outputImage }
   guard let output, let result = Studio.effects.createCGImage(output.cropped(to:region),from:region,format:.RGBA8,colorSpace:source.colorSpace ?? CGColorSpace(name:CGColorSpace.sRGB)) else { return }
-  NSGraphicsContext.current?.cgContext.draw(result,in:CGRect(x:region.minX/density,y:lift+region.minY/density,width:region.width/density,height:region.height/density))
+  cache?.effects.setObject(result,forKey:key,cost:result.bytesPerRow*result.height)
+  NSGraphicsContext.current?.cgContext.draw(result,in:destination)
  }
  func badge(_ m: Mark, center: CGPoint, diameter: CGFloat) {
  let circle = NSBezierPath(ovalIn:NSRect(x:center.x-diameter/2,y:center.y-diameter/2,width:diameter,height:diameter))
@@ -536,21 +618,78 @@ final class GlobalShortcuts {
  static func textFont(_ m: Mark) -> NSFont { NSFont.boldSystemFont(ofSize:max(14,m.width*5)) }
  // PNG keeps text and UI edges sharp and is what chat apps like Discord and Slack expect. The bitmap's point size is kept,
  // so Retina captures carry 144 dpi and paste at their on-screen size in apps that read it.
- static func pngData(_ im: NSImage) -> Data? {
-  let rep = (im.representations.first as? NSBitmapImageRep) ?? im.tiffRepresentation.flatMap { NSBitmapImageRep(data:$0) }
-  return rep?.representation(using:.png,properties:[:])
+ // Each export owns a freshly drawn bitmap. Only the encoder accesses it after submission.
+ private struct ExportBitmap: @unchecked Sendable { let value: NSBitmapImageRep }
+ private var clipboardRequest = UUID()
+ private let exportQueue = DispatchQueue(label:"Snapline PNG",qos:.userInitiated)
+ private func encode(_ image: NSImage, writeTo url: URL? = nil, completion: @escaping (Result<Data, Error>) -> Void) {
+  guard let bitmap = image.representations.first as? NSBitmapImageRep else {
+   completion(.failure(CocoaError(.fileWriteUnknown))); return
+  }
+  let input = ExportBitmap(value:bitmap)
+  exportQueue.async {
+   let result = Result {
+    guard let data = input.value.representation(using:.png,properties:[:]) else { throw CocoaError(.fileWriteUnknown) }
+    if let url { try data.write(to:url,options:.atomic) }
+    return data
+   }
+   DispatchQueue.main.async { completion(result) }
+  }
  }
- func save() { guard let im = flattened(),let data = Studio.pngData(im) else {return}; let p = NSSavePanel();p.allowedContentTypes = [.png];p.nameFieldStringValue = "Snapline-\(Int(Date().timeIntervalSince1970)).png"; if p.runModal() == .OK,let url=p.url { do {try data.write(to:url); if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].savedURL = url }; status="Saved to \(url.path)"} catch {status=error.localizedDescription} } }
- // The clipboard gets PNG data only. Writing the NSImage put an uncompressed TIFF there, often tens of MB for a Retina capture, which chat apps then had to convert.
- @discardableResult func copy(to pasteboard: NSPasteboard = .general) -> Bool {
-  guard let im = flattened(), let png = Studio.pngData(im) else { return false }
-  pasteboard.clearContents()
-  let success = pasteboard.setData(png,forType:.png)
-  status = success ? "Copied to clipboard as PNG" : "Clipboard unavailable. Your capture is still in this session."
-  return success
+ func save() {
+  guard let im = flattened() else { return }
+  let id = selected
+  let p = NSSavePanel(); p.allowedContentTypes = [.png]
+  p.nameFieldStringValue = "Snapline-\(Int(Date().timeIntervalSince1970)).png"
+  guard p.runModal() == .OK, let url = p.url else { return }
+  status = "Saving PNG…"
+  encode(im,writeTo:url) { result in
+   switch result {
+   case .success:
+    if let i = self.shots.firstIndex(where: { $0.id == id }) { self.shots[i].savedURL = url }
+    self.status = "Saved to \(url.path)"
+   case .failure(let error): self.status = error.localizedDescription
+   }
+  }
+ }
+ // Each clipboard action supersedes older work, including OCR.
+ func copy(to pasteboard: NSPasteboard = .general, successMessage: String = "Copied to clipboard as PNG", completion: @escaping (Bool) -> Void = { _ in }) {
+  let request = UUID(); clipboardRequest = request
+  guard let im = flattened() else { completion(false); return }
+  status = "Preparing PNG…"
+  encode(im) { result in
+   guard self.clipboardRequest == request else { completion(false); return }
+   guard case .success(let png) = result else { self.status = "Could not encode PNG"; completion(false); return }
+   pasteboard.clearContents()
+   let success = pasteboard.setData(png,forType:.png)
+   self.status = success ? successMessage : "Clipboard unavailable. Your capture is still in this session."
+   completion(success)
+  }
  }
  func pin() { guard let im=flattened() else{return};let w=NSWindow(contentRect:NSRect(x:100,y:100,width:480,height:320),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false);w.title="Pinned capture";w.level = .floating; let view=NSImageView();view.image=im;view.imageScaling = .scaleProportionallyUpOrDown;w.contentView=view;w.isReleasedWhenClosed=false;w.makeKeyAndOrderFront(nil);pins.append(w);status="Pinned above other windows" }
- func ocr() { guard let im=image,let cg=im.cgImage(forProposedRect:nil,context:nil,hints:nil) else{return}; let request=VNRecognizeTextRequest();do {try VNImageRequestHandler(cgImage:cg).perform([request]);let text=(request.results ?? []).compactMap{$0.topCandidates(1).first?.string}.joined(separator:"\n");NSPasteboard.general.clearContents();NSPasteboard.general.setString(text,forType:.string);status=text.isEmpty ? "No text found" : "Recognized text copied"}catch{status=error.localizedDescription} }
+ func ocr() {
+  guard let im = image, let cg = resources(im).pixels else { return }
+  let token = UUID(); clipboardRequest = token
+  status = "Recognizing text…"
+  DispatchQueue.global(qos:.userInitiated).async {
+   let result = Result {
+    let request = VNRecognizeTextRequest()
+    try VNImageRequestHandler(cgImage:cg).perform([request])
+    return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator:"\n")
+   }
+   DispatchQueue.main.async {
+    guard self.clipboardRequest == token else { return }
+    switch result {
+    case .success(let text):
+     NSPasteboard.general.clearContents()
+     let copied = NSPasteboard.general.setString(text,forType:.string)
+     self.status = !copied ? "Clipboard unavailable" : text.isEmpty ? "No text found" : "Recognized text copied"
+    case .failure(let error): self.status = error.localizedDescription
+    }
+   }
+  }
+ }
+
 }
 // Interface tokens. See DESIGN.md for the reasoning behind them.
 // Chrome is drawn with the system's semantic colors, materials and controls, so it follows light and dark mode and the accent color set in System Settings.
@@ -652,7 +791,7 @@ struct SidebarView: View {
  }
  func row(_ shot: Shot) -> some View {
   HStack(spacing:8) {
-   Image(nsImage:shot.image).resizable().interpolation(.high).aspectRatio(contentMode:.fit).frame(width:40,height:28).background(Color.primary.opacity(0.06))
+   Image(nsImage:s.thumbnail(shot)).resizable().interpolation(.high).aspectRatio(contentMode:.fit).frame(width:40,height:28).background(Color.primary.opacity(0.06))
     .clipShape(RoundedRectangle(cornerRadius:4,style:.continuous)).overlay(RoundedRectangle(cornerRadius:4,style:.continuous).strokeBorder(Color.primary.opacity(0.14),lineWidth:0.5))
    VStack(alignment:.leading,spacing:1) {
     if renaming == shot.id { TextField("Name",text:s.nameBinding(shot.id)).textFieldStyle(.plain).focused($nameFocused).onSubmit { renaming = nil }.onExitCommand { renaming = nil } }
@@ -796,7 +935,7 @@ struct ContentView: View {
   let on = shot.id == s.selected
   return VStack(alignment:.leading,spacing:8) {
    Button { s.select(shot.id) } label: {
-    Image(nsImage:shot.image).resizable().interpolation(.high).aspectRatio(contentMode:.fit).shadow(color:.black.opacity(0.18),radius:3,y:1).padding(12).frame(height:150).frame(maxWidth:.infinity)
+    Image(nsImage:s.thumbnail(shot)).resizable().interpolation(.high).aspectRatio(contentMode:.fit).shadow(color:.black.opacity(0.18),radius:3,y:1).padding(12).frame(height:150).frame(maxWidth:.infinity)
      .background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:10,style:.continuous))
      .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(on ? Color.accentColor : Color.clear,lineWidth:3)).contentShape(Rectangle())
    }.buttonStyle(.plain).help("Open in the editor")
@@ -809,11 +948,101 @@ struct ContentView: View {
 
 }
 
+// Keep unchanged raster tiles across mouse events. Dirty tiles use the export drawing code at source resolution.
+@MainActor final class CanvasRaster {
+ struct Tile: Identifiable {
+  let id: Int
+  let rect: CGRect
+  let image: NSImage
+ }
+ private var source: NSImage?
+ private var marks: [Mark] = []
+ private var live: Mark?
+ private var size = NSSize.zero
+ private var committed: [Tile] = []
+ private var frame: [Tile] = []
+ func update(_ studio: Studio, image: NSImage, marks: [Mark], live: Mark?) -> (NSSize, [Tile]) {
+  let changed = source !== image || self.marks != marks
+  if !changed && self.live == live { return (size,frame) }
+  let cache = studio.resources(image)
+  let effective = live.map { draft in marks.filter { $0.id != draft.id } + [draft] } ?? marks
+  let base = studio.cachedLayout(image.size,marks:marks).canvas
+  let canvas = live == nil ? base : studio.cachedLayout(image.size,marks:effective).canvas
+  if changed {
+   source = image; self.marks = marks; committed = []
+  }
+  let width = Int((canvas.width*cache.density).rounded()), height = Int((canvas.height*cache.density).rounded())
+  var rects: [CGRect] = []
+  for y in stride(from:0,to:height,by:768) {
+   for x in stride(from:0,to:width,by:768) {
+    rects.append(CGRect(x:x,y:y,width:min(768,width-x),height:min(768,height-y)))
+   }
+  }
+  if committed.isEmpty && canvas == base {
+   let bitmap = studio.paint(image,marks:marks,cache:cache)
+   committed = rects.enumerated().map { crop(bitmap,id:$0.offset,rect:$0.element) }
+  }
+  if live == nil { frame = committed }
+  else if let live {
+   let original = marks.first { $0.id == live.id }
+   let scale = CGAffineTransform(scaleX:CGFloat(width)/canvas.width,y:CGFloat(height)/canvas.height)
+   let capture = CGRect(x:0,y:canvas.height-image.size.height,width:image.size.width,height:image.size.height)
+   var dirty = [live, original].compactMap { $0 }.map { bounds($0,image:capture).applying(scale) }
+   if (original?.note ?? "") != live.note {
+    dirty.append(CGRect(x:capture.width,y:0,width:canvas.width-capture.width,height:canvas.height).applying(scale))
+   }
+   let oldSpots = marks.filter { $0.tool == "flashlight.on.fill" }
+   let newSpots = effective.filter { $0.tool == "flashlight.on.fill" }
+   let shadeChanged = oldSpots.last.map { Studio.shade($0.width) } != newSpots.last.map { Studio.shade($0.width) }
+   let previous = frame
+   let prior = self.live
+   let canReuseSpotlight = !changed && canvas == size && live.tool == "flashlight.on.fill" &&
+    prior?.tool == live.tool && prior?.width == live.width &&
+    (prior?.id == live.id || (original == nil && !marks.contains { $0.id == prior?.id }))
+   func spotlightArea(_ mark: Mark) -> CGRect {
+    return CGRect(x:min(mark.start.x,mark.end.x)*capture.width,y:capture.minY+(1-max(mark.start.y,mark.end.y))*capture.height,
+                 width:abs(mark.start.x-mark.end.x)*capture.width,height:abs(mark.start.y-mark.end.y)*capture.height)
+     .applying(scale)
+   }
+   let reused: [Tile?] = rects.enumerated().map { id, rect in
+    if canReuseSpotlight, let prior, spotlightArea(prior).intersection(rect.insetBy(dx:-1,dy:-1)) == spotlightArea(live).intersection(rect.insetBy(dx:-1,dy:-1)) { return previous[id] }
+    if canvas == base && !shadeChanged && !dirty.contains(where:{ $0.intersects(rect) }) { return committed[id] }
+    return nil
+   }
+   let redraw = rects.indices.filter { reused[$0] == nil }
+   if redraw.isEmpty { frame = reused.compactMap { $0 } }
+   else {
+    let bitmap = studio.paint(image,marks:effective,cache:cache,tiles:redraw.map { rects[$0] })
+    frame = rects.enumerated().map { reused[$0.offset] ?? crop(bitmap,id:$0.offset,rect:$0.element) }
+   }
+  }
+  size = canvas; self.live = live
+  return (canvas,frame)
+ }
+ private func crop(_ bitmap: NSBitmapImageRep, id: Int, rect: CGRect) -> Tile {
+  let crop = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:Int(rect.width),pixelsHigh:Int(rect.height),bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+  crop.size = NSSize(width:rect.width*bitmap.size.width/CGFloat(bitmap.pixelsWide),height:rect.height*bitmap.size.height/CGFloat(bitmap.pixelsHigh))
+  let x = Int(rect.minX)*4, y = bitmap.pixelsHigh-Int(rect.maxY)
+  for row in 0..<crop.pixelsHigh {
+   memcpy(crop.bitmapData!+row*crop.bytesPerRow,bitmap.bitmapData!+(y+row)*bitmap.bytesPerRow+x,crop.pixelsWide*4)
+  }
+  let image = NSImage(size:crop.size); image.addRepresentation(crop)
+  return Tile(id:id,rect:rect,image:image)
+ }
+ private func bounds(_ mark: Mark, image: CGRect) -> CGRect {
+  let points = ([mark.start,mark.end] + mark.points).map { CGPoint(x:$0.x*image.width,y:image.minY+(1-$0.y)*image.height) }
+  let x = points.map(\.x), y = points.map(\.y)
+  let text = mark.tool == "textformat" ? (mark.text as NSString).size(withAttributes:[.font:Studio.textFont(mark)]) : .zero
+  let margin = max(40,mark.width*5,text.width+20,text.height+32)
+  return CGRect(x:x.min()!-margin,y:y.min()!-margin,width:x.max()!-x.min()!+2*margin,height:y.max()!-y.min()!+2*margin)
+ }
+}
 // The capture with its marks, and everything that draws, selects, moves and types on it. Used by the workspace stage and by quick markup.
 struct MarkupCanvas: View {
  @ObservedObject var s: Studio
  @State private var dragStart: CGPoint?
  @State private var drawing: [CGPoint] = []
+ @State private var raster = CanvasRaster()
  @State private var draft: Mark?
  @State private var moveOriginal: Mark?
  @State private var pressedNote: UUID?
@@ -823,11 +1052,19 @@ struct MarkupCanvas: View {
  var body: some View {
   if let image=s.image {
     let live = draft ?? s.noteBeingEdited
-    let canvas = s.canvasSize(extra:live)
+    let (canvas, tiles) = raster.update(s,image:image,marks:s.marks,live:live)
+    let density = s.resources(image).density
+    let pixelWidth = (canvas.width*density).rounded(), pixelHeight = (canvas.height*density).rounded()
     GeometryReader { g in
     // The image occupies the top-left of the canvas; any notes column sits to its right.
     let iw = g.size.width*image.size.width/max(1,canvas.width), ih = g.size.height*image.size.height/max(1,canvas.height)
-    Image(nsImage:s.output(extra:live) ?? image).resizable().frame(width:g.size.width,height:g.size.height)
+    ZStack(alignment:.topLeading) {
+     ForEach(tiles) { tile in
+      let x = g.size.width/pixelWidth, y = g.size.height/pixelHeight
+      Image(nsImage:tile.image).resizable().frame(width:tile.rect.width*x,height:tile.rect.height*y)
+       .offset(x:tile.rect.minX*x,y:(pixelHeight-tile.rect.maxY)*y)
+     }
+    }.frame(width:g.size.width,height:g.size.height,alignment:.topLeading).compositingGroup()
     .overlay(alignment:.topLeading) { if s.editingNote == nil, draft == nil, let mark = s.marks.first(where: {$0.id == s.selectedMark}), mark.tool != "number.circle" { Circle().fill(Color.white).frame(width:11,height:11).overlay(Circle().strokeBorder(Color.accentColor,lineWidth:2.5)).shadow(color:.black.opacity(0.3),radius:2,y:1).position(x:mark.start.x*iw,y:mark.start.y*ih) } }
     .overlay(alignment:.topLeading) { if let mark = (draft?.id == s.selectedMark ? draft : nil) ?? s.marks.first(where: {$0.id == s.selectedMark}), mark.tool == "number.circle" { let d = 32*iw/image.size.width+8; Circle().stroke(Color.accentColor,lineWidth:2).frame(width:d,height:d).position(x:mark.start.x*iw,y:mark.start.y*ih) } }
     .overlay(alignment:.topLeading) { if let mark = s.marks.first(where: {$0.id == s.editingNote}) {
@@ -995,10 +1232,12 @@ struct QuickMarkupView: View {
 // The floating thumbnail: a small dark panel on the HUD material, in the corner chosen in Settings.
 struct CapturePreview: View {
  var image: NSImage
- var copied: Bool
+ @ObservedObject var studio: Studio
+ var captureID: UUID
+ private var copied: Bool { studio.autoCopiedShot == captureID }
  @State private var copiedAgain = false
  var edit: () -> Void
- var copy: () -> Bool
+ var copy: (@escaping (Bool) -> Void) -> Void
  var save: () -> Void
  var dismiss: () -> Void
  var body: some View {
@@ -1010,11 +1249,51 @@ struct CapturePreview: View {
     Button(action:dismiss){ Image(systemName:"xmark.circle.fill").font(.system(size:14)).foregroundStyle(.secondary).frame(width:20,height:20).contentShape(Rectangle()) }.buttonStyle(.plain).help("Dismiss").accessibilityLabel("Dismiss thumbnail")
    }.font(.system(size:11,weight:.medium))
    Button(action:edit) { Image(nsImage:image).resizable().aspectRatio(contentMode:.fit).frame(maxWidth:.infinity).frame(height:125).background(Color.black.opacity(0.3)).clipShape(RoundedRectangle(cornerRadius:6,style:.continuous)).contentShape(Rectangle()) }.buttonStyle(.plain).help("Open capture to annotate and draw")
-   HStack(spacing:6) { Button("Edit",action:edit);Button("Copy"){copiedAgain = copy()};Button("Save…",action:save);Spacer(minLength:0) }.controlSize(.small)
+   HStack(spacing:6) { Button("Edit",action:edit);Button("Copy"){copy { copiedAgain = $0 }};Button("Save…",action:save);Spacer(minLength:0) }.controlSize(.small)
   }.padding(10).frame(maxWidth:.infinity,maxHeight:.infinity).background(BlurBackdrop(radius:14)).clipShape(RoundedRectangle(cornerRadius:14,style:.continuous))
    .overlay(RoundedRectangle(cornerRadius:14,style:.continuous).strokeBorder(Color.white.opacity(0.16),lineWidth:1)).preferredColorScheme(.dark)
  }
 }
+@MainActor private func renderSample(width: Int, height: Int) -> (NSImage, [Mark]) {
+ let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:width,pixelsHigh:height,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+ bitmap.size = NSSize(width:width/2,height:height/2)
+ NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep:bitmap)
+ NSColor.systemBlue.setFill(); NSRect(origin:.zero,size:bitmap.size).fill()
+ NSColor.systemOrange.setFill()
+ for x in stride(from:0,to:width/2,by:34) { NSRect(x:x,y:0,width:13,height:height/2).fill() }
+ NSGraphicsContext.restoreGraphicsState()
+ let image = NSImage(size:bitmap.size); image.addRepresentation(bitmap)
+ let tools = ["flashlight.on.fill","aqi.medium","squareshape.split.3x3","aqi.medium","flashlight.on.fill","number.circle"]
+ let marks = tools.enumerated().map { index, tool in
+  let x = 0.06+Double(index)*0.10
+  return Mark(tool:tool,start:CGPoint(x:x,y:0.11),end:tool == "number.circle" ? CGPoint(x:x,y:0.11) : CGPoint(x:x+0.29,y:0.61),text:"1",width:CGFloat(index+4),note:tool == "number.circle" ? "A numbered note" : "")
+ }
+ return (image,marks)
+}
+
+@MainActor private func renderBenchmark() {
+ let studio = Studio()
+ let (image, marks) = renderSample(width:5120,height:2880)
+ let raster = CanvasRaster()
+ _ = studio.render(image,marks:marks)
+ _ = raster.update(studio,image:image,marks:marks,live:nil)
+ let draft = Mark(tool:"rectangle",start:CGPoint(x:0.15,y:0.7),end:CGPoint(x:0.2,y:0.8))
+ func measure(_ run: (Mark?) -> Void, drafts: (Int) -> Mark?) -> Double {
+  let start = ProcessInfo.processInfo.systemUptime
+  for i in 0..<12 { autoreleasepool { run(drafts(i)) } }
+  return (ProcessInfo.processInfo.systemUptime-start)*1000/12
+ }
+ func timing(_ label: String, drafts: (Int) -> Mark?) {
+  let full = measure({ live in _ = studio.render(image,marks:live.map { draft in marks.filter { $0.id != draft.id } + [draft] } ?? marks) },drafts:drafts)
+  let cached = measure({ _ = raster.update(studio,image:image,marks:marks,live:$0) },drafts:drafts)
+  print(String(format:"%@: %.3f ms full, %.3f ms cached",label,full,cached))
+ }
+ timing("Unrelated update") { _ in nil }
+ timing("New rectangle") { i in var m = draft; m.end.x += Double(i)*0.004; return m }
+ timing("Move number") { i in var m = marks[5]; m.start.x += Double(i)*0.004; return m }
+ timing("New spotlight") { i in var m = draft; m.tool = "flashlight.on.fill"; m.end.x += Double(i)*0.004; return m }
+}
+
 extension ContentView {
  func selfTest() {
  var failures = 0
@@ -1084,10 +1363,51 @@ extension ContentView {
  let column = NSBitmapImageRep(data:noted.tiffRepresentation!)!
  let far = column.colorAt(x:column.pixelsWide-3,y:column.pixelsHigh-3)!.usingColorSpace(.deviceRGB)!
  check(far.redComponent > 0.99 && far.greenComponent > 0.99 && far.blueComponent > 0.99)
+ // Compare each tile at its exact pixel position, including tiles reused from the committed frame.
+ let (sample, mixed) = renderSample(width:1600,height:1000)
+ let raster = CanvasRaster()
+ func matchesFull(_ live: Mark?, marks: [Mark] = mixed) -> Bool {
+  let effective = live.map { draft in marks.filter { $0.id != draft.id } + [draft] } ?? marks
+  let (size, tiles) = raster.update(s,image:sample,marks:marks,live:live)
+  let full = s.render(sample,marks:effective)
+  guard size == full.size, let reference = full.representations.first as? NSBitmapImageRep else { return false }
+  for tile in tiles {
+   guard let bitmap = tile.image.representations.first as? NSBitmapImageRep else { return false }
+   let top = reference.pixelsHigh-Int(tile.rect.maxY)
+   for y in 0..<bitmap.pixelsHigh {
+    let source = reference.bitmapData! + (top+y)*reference.bytesPerRow + Int(tile.rect.minX)*4
+    let row = bitmap.bitmapData! + y*bitmap.bytesPerRow
+    if memcmp(source,row,bitmap.pixelsWide*4) != 0 {
+     let i = (0..<bitmap.pixelsWide*4).first { source[$0] != row[$0] }!
+     print("Pixel mismatch",tile.rect,y,i/4,Array(UnsafeBufferPointer(start:source+i/4*4,count:4)),Array(UnsafeBufferPointer(start:row+i/4*4,count:4)))
+     return false
+    }
+   }
+  }
+  return true
+ }
+ check(matchesFull(nil))
+ check(matchesFull(Mark(tool:"rectangle",start:CGPoint(x:0.08,y:0.1),end:CGPoint(x:0.28,y:0.35))))
+ var spotlight = mixed[0]; spotlight.start.x += 0.08; spotlight.width = 15
+ check(matchesFull(spotlight))
+ spotlight.end.y += 0.06; check(matchesFull(spotlight))
+ var movedBlur = mixed[1]; movedBlur.start.x += 0.1; movedBlur.end.x += 0.1
+ check(matchesFull(movedBlur))
+ var movedNote = mixed[5]; movedNote.start.x -= 0.2; movedNote.end = movedNote.start
+ check(matchesFull(movedNote))
+ movedNote.note = String(repeating:"A longer note ",count:80)
+ check(matchesFull(movedNote))
+ var restyled = mixed; restyled[5].tint = .systemYellow
+ check(matchesFull(nil,marks:restyled)); check(matchesFull(nil))
  // Copy writes PNG without touching the real clipboard.
  let board = NSPasteboard(name:NSPasteboard.Name("com.bramvgent.snapline.selftest"))
  // macOS also lists TIFF, converted only if an app asks for it; the data we write, and the first type apps see, is PNG.
- check(s.copy(to:board) && board.types?.first == .png && board.data(forType:.png)?.prefix(4) == Data([0x89,0x50,0x4E,0x47]))
+ var copied: Bool?, superseded: Bool?
+ s.copy(to:board) { superseded = $0 }
+ s.copy(to:board) { copied = $0 }
+ let deadline = Date().addingTimeInterval(5)
+ while copied == nil && Date() < deadline { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
+ check(superseded == false && copied == true && board.types?.first == .png && board.data(forType:.png)?.prefix(4) == Data([0x89,0x50,0x4E,0x47]))
  board.releaseGlobally()
  // Menu bar hiding: a divider is only pushed wide while the arrow stays to its right, so the arrow can never be hidden with the rest.
  let inOrder = MenuBarLayout(arrow:900,divider:870,alwaysHidden:700), arrowLeft = MenuBarLayout(arrow:850,divider:870,alwaysHidden:700), mixedUp = MenuBarLayout(arrow:900,divider:870,alwaysHidden:880)
@@ -1138,7 +1458,7 @@ extension ContentView {
  }
  check(AreaSelection.pixelRect(CGRect(x:10,y:20,width:100,height:50),in:CGSize(width:1000,height:600),pixels:CGSize(width:2000,height:1200)) == CGRect(x:20,y:1060,width:200,height:100))
  guard failures == 0 else { fflush(stdout); exit(1) }
- print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, spotlight, counter notes, default capture flow, PNG clipboard")
+ print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, spotlight, counter notes, default capture flow, ordered PNG clipboard and byte-identical preview tiles")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
  print("PASS: menu bar hiding order checks, older preferences, icon spacing choices, finder places and names")
  print("PASS: items left out for lack of room, items matched to windows, room needed, contents and size of the bar")
@@ -1385,7 +1705,8 @@ extension NSToolbarItem.Identifier {
  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 @main enum SnaplineApp {
- static func main() {
+ @MainActor static func main() {
+  if CommandLine.arguments.contains("--bench") { renderBenchmark(); return }
   let app = NSApplication.shared
   let delegate = Delegate()
   app.delegate = delegate
