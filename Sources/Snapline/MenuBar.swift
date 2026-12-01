@@ -17,6 +17,13 @@ import ServiceManagement
 // with it and leave nothing to click. Every push is checked against the real positions first (MenuBarLayout), and a
 // second check afterwards brings everything back if the arrow is not on screen anyway.
 
+// Where the hidden items appear when you ask for them: in the menu bar itself, or in the bar under it (MenuBarShelf.swift).
+enum MenuBarShow: String, Codable, CaseIterable, Identifiable {
+ case menuBar, shelf, automatic
+ var id: String { rawValue }
+ var title: String { switch self { case .menuBar: return "In the Menu Bar"; case .shelf: return "In a Bar Below It"; case .automatic: return "In a Bar When They Do Not Fit" } }
+}
+
 struct MenuBarPreferences: Codable, Equatable {
  var enabled = true
  var autoHide = false
@@ -24,6 +31,7 @@ struct MenuBarPreferences: Codable, Equatable {
  var alwaysHidden = false
  var dividers = true
  var hover = false
+ var show = MenuBarShow.automatic
  init() {}
  // Every key is optional when reading, so preferences saved by an older build keep working when a setting is added.
  init(from decoder: Decoder) throws {
@@ -34,6 +42,8 @@ struct MenuBarPreferences: Codable, Equatable {
   alwaysHidden = try saved.decodeIfPresent(Bool.self, forKey: .alwaysHidden) ?? fresh.alwaysHidden
   dividers = try saved.decodeIfPresent(Bool.self, forKey: .dividers) ?? fresh.dividers
   hover = try saved.decodeIfPresent(Bool.self, forKey: .hover) ?? fresh.hover
+  // A choice this build does not know (saved by a newer one) falls back to the default as well.
+  show = ((try? saved.decodeIfPresent(MenuBarShow.self, forKey: .show)) ?? nil) ?? fresh.show
  }
 }
 
@@ -81,6 +91,11 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
 
 @MainActor final class MenuBarManager: NSObject, ObservableObject {
  static let shared = MenuBarManager()
+ // Off for now: since macOS 27.2 a divider wider than the free room no longer pushes its neighbours away. macOS caps the
+ // width at 5,000 points, parks the divider at the left end and lays the other items out as if it were not there, so
+ // nothing is hidden. While this is false Snapline adds no arrow or dividers; the saved layout and settings are kept.
+ // `--menubar-check` still runs the real thing, to see whether a fix or a macOS update brings it back.
+ static let available = false
  @Published var preferences = MenuBarPreferences() { didSet { guard preferences != oldValue else { return }; save(); if live { rebuild() } } }
  @Published private(set) var reveal: MenuBarReveal = .shown
  // Shown in Settings when something needs your attention, such as a divider in the wrong place.
@@ -98,6 +113,8 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
  private var hoverMonitors: [Any] = []
  private var hoverTimer: DispatchWorkItem?
  private var pointerWasInMenuBar = false
+ private var roomTimer: DispatchWorkItem?
+ private var itemsTimer: DispatchWorkItem?
  // True while the items are showing only for the moment: the pointer came up to the menu bar, or the finder opened a hidden item.
  // A click on the arrow or the shortcut clears it, and the items then stay until you hide them.
  private var temporary = false
@@ -113,13 +130,27 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
  private func save() { if let data = try? JSONEncoder().encode(preferences) { defaults.set(data, forKey: "menuBar") } }
 
  // Called once at launch, never in the headless modes (--self-test, --screenshot), which must not touch the real menu bar.
- func start() {
-  guard !live else { return }
+ func start(check: Bool = false) {
+  guard Self.available || check, !live else { return }
   live = true
   NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
    Task { @MainActor [weak self] in self?.settle() }
   }
+  // The bar's list of items is kept ready, so it can open at once and so the room they need is known before they are shown.
+  for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+   NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+    Task { @MainActor [weak self] in self?.refreshItems(after: 3) }
+   }
+  }
   rebuild()
+ }
+ // Only when the bar can come into play: otherwise other apps are not asked anything until you open the finder.
+ private func refreshItems(after seconds: Double = 1) {
+  itemsTimer?.cancel(); itemsTimer = nil
+  guard preferences.enabled, preferences.show != .menuBar, AXIsProcessTrusted() else { return }
+  let work = DispatchWorkItem { MenuBarFinder.shared.refresh() }
+  itemsTimer = work
+  DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
  }
 
  // MARK: Items
@@ -141,7 +172,7 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
  private func rebuild() {
   watchPointer(preferences.enabled && preferences.hover)
   guard preferences.enabled else {
-   hideTimer?.cancel(); guardTimer?.cancel(); popover?.close()
+   hideTimer?.cancel(); guardTimer?.cancel(); roomTimer?.cancel(); itemsTimer?.cancel(); popover?.close(); MenuBarShelf.shared.close()
    remove(alwaysHidden); remove(divider); remove(arrow)
    alwaysHidden = nil; divider = nil; arrow = nil; notice = nil
    return
@@ -186,9 +217,16 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
   return NSScreen.screens.contains { frame.maxX > $0.frame.minX && frame.minX < $0.frame.maxX }
  }
 
+ private var normal: CGFloat { preferences.dividers ? 12 : 6 }
+ // The room Snapline's own items take while nothing is pushed: the arrow and the divider, and the second divider when everything shows.
+ // macOS adds its icon spacing to each item's length; the arrow's window says how much that is right now.
+ func chromeWidth(all: Bool) -> CGFloat {
+  let spacing = frame(arrow).map { max(0, $0.width - 24) } ?? 16
+  return 24 + spacing + normal + spacing + (all && alwaysHidden != nil ? normal + spacing : 0)
+ }
+
  private func apply() {
   guard let divider else { return }
-  let normal: CGFloat = preferences.dividers ? 12 : 6
   let result = layout().lengths(for: reveal, normal: normal)
   // Push before un-pushing, so items that should stay hidden never slide into view for a frame.
   let changes: [(NSStatusItem?, CGFloat)] = [(divider, result.divider), (alwaysHidden, result.alwaysHidden)]
@@ -199,6 +237,7 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
   refreshButtons()
   scheduleHide()
   scheduleGuard()
+  refreshItems()
  }
 
  private func refreshButtons() {
@@ -235,31 +274,79 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
 
  // MARK: Actions
 
- private func set(_ next: MenuBarReveal) { reveal = next; apply() }
+ private func set(_ next: MenuBarReveal) { roomTimer?.cancel(); roomTimer = nil; reveal = next; apply() }
  func toggle() {
   guard preferences.enabled, arrow != nil else { return }
   popover?.close()
   temporary = false
-  if reveal == .hidden { set(.shown); return }
+  let shelf = MenuBarShelf.shared
+  if shelf.isOpen || shelf.justDismissed { shelf.close(); return }
+  if reveal == .hidden { show(all: false); return }
   set(.hidden)
   if reveal != .hidden { notice = Self.wrongOrder; explain(Self.wrongOrder) }
+ }
+ // The always-hidden section as well (Option-click on the arrow). A second time puts it away again.
+ private func toggleAll() {
+  popover?.close()
+  temporary = false
+  let shelf = MenuBarShelf.shared
+  if shelf.isOpen || shelf.justDismissed { let had = shelf.all; shelf.close(); if !had { shelf.open(all: true) } }
+  else if reveal == .all { set(.shown) }
+  else { show(all: true) }
+ }
+
+ // MARK: The menu bar or the bar under it
+
+ // Whether the hidden items go in the bar. The bar lists them through Accessibility, so without that permission it is always the menu bar.
+ private func usesShelf(all: Bool) -> Bool {
+  guard AXIsProcessTrusted() else { return false }
+  switch preferences.show {
+  case .menuBar: return false
+  case .shelf: return true
+  case .automatic: return !MenuBarFinder.shared.fits(all: all, chrome: chromeWidth(all: all), room: MenuBarRoom.available(on: MenuBarRoom.pointerScreen))
+  }
+ }
+ private func show(all: Bool, key: Bool = true) {
+  if usesShelf(all: all) {
+   // Whatever is showing in the menu bar goes back first, so each item is in one place only.
+   if reveal != .hidden { set(.hidden) }
+   MenuBarShelf.shared.open(all: all, key: key)
+   return
+  }
+  set(all ? .all : .shown)
+  checkRoom(key: key)
+ }
+ // The room next to a notch is known beforehand; the room next to an app's menus is not. So after showing items in the
+ // menu bar under "automatic", this looks whether macOS left any of them out, and if so uses the bar after all.
+ private func checkRoom(key: Bool) {
+  roomTimer?.cancel(); roomTimer = nil
+  guard preferences.show == .automatic, reveal != .hidden, AXIsProcessTrusted(), let screen = MenuBarRoom.pointerScreen.map(MenuBarRoom.rect(of:)) else { return }
+  let work = DispatchWorkItem { [weak self] in
+   guard let self, self.reveal != .hidden, !MenuBarRoom.crowded(MenuBarRoom.windows(), screens: [screen]).isEmpty else { return }
+   let all = self.reveal == .all
+   self.set(.hidden)
+   if self.reveal == .hidden { MenuBarShelf.shared.open(all: all, key: key) }
+  }
+  roomTimer = work
+  DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
  }
  // For the finder (MenuBarItems.swift): show a hidden item long enough to use it, then hide again once its menu has closed.
  func revealTemporarily(all: Bool) { guard preferences.enabled, arrow != nil else { return }; temporary = true; set(all ? .all : .shown) }
  func hideWhenFree() { if temporary { hideAfterHover(1.5) } }
  var arrowFrame: NSRect? { frame(arrow) }
- func showAll() { guard preferences.enabled, arrow != nil else { return }; temporary = false; set(.all) }
 
  @objc private func arrowClicked(_ sender: Any?) {
   let event = NSApp.currentEvent
   if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true { showMenu() }
-  else if event?.modifierFlags.contains(.option) == true, preferences.alwaysHidden { reveal == .all ? set(.shown) : showAll() }
+  else if event?.modifierFlags.contains(.option) == true, preferences.alwaysHidden { toggleAll() }
   else { toggle() }
  }
  private func showMenu() {
   guard let arrow else { return }
   let menu = NSMenu()
   func add(_ title: String, _ action: Selector) { let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self; menu.addItem(item) }
+  // The bar goes away for a click outside it, this one included, so the menu describes the menu bar alone.
+  MenuBarShelf.shared.close()
   add(reveal == .hidden ? "Show Hidden Items" : "Hide Items", #selector(menuToggle))
   if preferences.alwaysHidden { add(reveal == .all ? "Hide Always-Hidden Items" : "Show Always-Hidden Items", #selector(menuShowAll)) }
   add("Find a Menu Bar Item…", #selector(menuFind))
@@ -271,7 +358,7 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
   arrow.menu = nil
  }
  @objc private func menuToggle() { toggle() }
- @objc private func menuShowAll() { reveal == .all ? set(.shown) : showAll() }
+ @objc private func menuShowAll() { toggleAll() }
  @objc private func menuSettings() { Studio.shared.showSettings(.menubar) }
  @objc private func menuFind() { MenuBarFinder.shared.open() }
 
@@ -297,8 +384,12 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
   let level = Int(CGWindowLevelForKey(.popUpMenuWindow))
   return windows.contains { $0[kCGWindowLayer as String] as? Int == level }
  }
+ // The bar under the menu bar counts as part of it for the pointer, with the few points between the two.
+ private var pointerAtBar: Bool {
+  pointerInMenuBar || MenuBarShelf.shared.frame.map { NSMouseInRect(NSEvent.mouseLocation, $0.insetBy(dx: -8, dy: -8), false) } == true
+ }
  // You may be reading the menu bar, using a menu or dragging an icon: not the moment to move things.
- private var busy: Bool { pointerInMenuBar || NSEvent.pressedMouseButtons != 0 || menuOpen }
+ private var busy: Bool { pointerAtBar || NSEvent.pressedMouseButtons != 0 || menuOpen }
 
  // Showing on hover: the pointer resting in the menu bar reveals the hidden items, and leaving it hides them again.
  private func watchPointer(_ on: Bool) {
@@ -313,17 +404,17 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
   if let local = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved, handler: { [weak self] event in MainActor.assumeIsolated { self?.pointerMoved() }; return event }) { hoverMonitors.append(local) }
  }
  private func pointerMoved() {
-  let inside = pointerInMenuBar
+  let inside = pointerAtBar
   guard inside != pointerWasInMenuBar else { return }
   pointerWasInMenuBar = inside
   hoverTimer?.cancel(); hoverTimer = nil
   if inside {
    // A short rest, so the items do not jump out when the pointer only brushes the top of the screen or a window is being dragged there.
-   guard reveal == .hidden, NSEvent.pressedMouseButtons == 0 else { return }
+   guard reveal == .hidden, !MenuBarShelf.shared.isOpen, NSEvent.pressedMouseButtons == 0 else { return }
    hoverAfter(0.25) { bar in
-    guard bar.pointerInMenuBar, bar.reveal == .hidden, NSEvent.pressedMouseButtons == 0 else { return }
+    guard bar.pointerInMenuBar, bar.reveal == .hidden, !MenuBarShelf.shared.isOpen, NSEvent.pressedMouseButtons == 0 else { return }
     bar.temporary = true
-    bar.set(.shown)
+    bar.show(all: false, key: false)
    }
   } else if temporary { hideAfterHover(0.8) }
  }
@@ -334,11 +425,14 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
  }
  private func hideAfterHover(_ seconds: Double) {
   hoverAfter(seconds) { bar in
-   guard bar.temporary, bar.reveal != .hidden else { return }
+   guard bar.temporary else { return }
+   // Already put away some other way, such as a click outside the bar.
+   guard bar.reveal != .hidden || MenuBarShelf.shared.isOpen else { bar.temporary = false; return }
    // The pointer back in the menu bar, or a menu you opened from one of the revealed icons, keeps them in place.
    if bar.busy { bar.hideAfterHover(0.5); return }
    bar.temporary = false
-   bar.set(.hidden)
+   MenuBarShelf.shared.close()
+   if bar.reveal != .hidden { bar.set(.hidden) }
   }
  }
 
@@ -380,7 +474,7 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
  // the way to find out whether a macOS update has changed how the menu bar lays items out. Your items flicker while it runs.
  func runCheck() {
   guard preferences.enabled else { print("Hide Menu Bar Items is turned off in Settings, so there is nothing to check."); exit(0) }
-  start()
+  start(check: true)
   let before = reveal
   var failures = 0
   func visibleItems() -> Int {
@@ -404,11 +498,29 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { report(step.0, expect: step.2) }
    }
   }
-  DispatchQueue.main.asyncAfter(deadline: .now() + 1.5 + Double(steps.count) * 1.2 + 0.5) {
+  func finish() {
    for name in [Self.arrowName, Self.dividerName, Self.alwaysHiddenName] { print("saved position \(name): \(self.defaults.object(forKey: Self.positionPrefix + name) ?? "none")") }
    print(failures == 0 ? "PASS: menu bar items hide and come back, and the arrow stays on screen" : "FAIL: \(failures) problem(s)")
    fflush(stdout)
    exit(failures == 0 ? 0 : 1)
+  }
+  DispatchQueue.main.asyncAfter(deadline: .now() + 1.5 + Double(steps.count) * 1.2 + 0.5) {
+   // The bar, and what it depends on: the window list marking the items macOS leaves out, and each item being matched to its window.
+   let screen = MenuBarRoom.pointerScreen, room = MenuBarRoom.available(on: screen), windows = MenuBarRoom.windows()
+   print("Room: \(Int(room)) points on \(screen?.localizedName ?? "the screen")\(screen.map { $0.safeAreaInsets.top > 0 } == true ? " (next to the notch)" : ""), \(windows.count) item windows, \(MenuBarRoom.crowded(windows, screens: MenuBarRoom.screens()).count) left out by macOS for lack of room")
+   guard AXIsProcessTrusted() else { print("Bar: not checked, it needs the Accessibility permission"); finish(); return }
+   MenuBarFinder.shared.refresh {
+    let items = MenuBarFinder.shared.items, unmatched = items.filter { MenuBarRoom.window(at: $0.frame, in: MenuBarRoom.windows()) == nil }.count
+    MenuBarShelf.shared.open(all: true, key: false)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+     let shelf = MenuBarShelf.shared, chrome = self.chromeWidth(all: false)
+     print("Bar: \(shelf.shown.count) of \(items.count) items in it, \(shelf.frame.map { "\(Int($0.width)) wide at x \(Int($0.minX))" } ?? "not open"), \(unmatched) items without a window, hidden items fit in the menu bar \(MenuBarFinder.shared.fits(all: false, chrome: chrome, room: room)) (they need \(Int(items.filter { $0.place != .alwaysHidden }.reduce(chrome) { $0 + $1.width })))")
+     if !shelf.isOpen { failures += 1; print("FAIL: the bar did not open") }
+     if unmatched > 0 { failures += 1; print("FAIL: items could not be matched to their windows") }
+     shelf.close()
+     finish()
+    }
+   }
   }
  }
 }
@@ -416,20 +528,15 @@ enum MenuBarSpacing: String, CaseIterable, Identifiable {
 // The Menu Bar tab of Settings.
 struct MenuBarSettings: View {
  @ObservedObject var bar = MenuBarManager.shared
+ @ObservedObject var finder = MenuBarFinder.shared
+ @State private var trusted = AXIsProcessTrusted()
  @State private var spacing = MenuBarSpacing.current
  @State private var spacingChanged = false
  var body: some View {
-  Section {
-   Toggle("Hide Menu Bar Items", isOn: $bar.preferences.enabled)
-   if bar.preferences.enabled {
-    Toggle("Hide Again Automatically", isOn: $bar.preferences.autoHide)
-    if bar.preferences.autoHide { Picker("Hide After", selection: $bar.preferences.delay) { Text("5 Seconds").tag(5); Text("10 Seconds").tag(10); Text("15 Seconds").tag(15); Text("30 Seconds").tag(30); Text("1 Minute").tag(60) } }
-    Toggle("Show When the Pointer Is in the Menu Bar", isOn: $bar.preferences.hover)
-    Toggle("Always-Hidden Section", isOn: $bar.preferences.alwaysHidden)
-    Toggle("Show Dividers", isOn: $bar.preferences.dividers)
+  if MenuBarManager.available { hiding } else {
+   Section { LabeledContent("Hide Menu Bar Items") { Text("Not Available").foregroundStyle(.secondary) } } header: { Text("Hidden Items") } footer: {
+    footnote("Hiding menu bar items is turned off in this version: macOS 27.2 changed how the menu bar lays out its icons, and the arrow could no longer hide them. Your arrangement and settings are kept for when it returns.")
    }
-  } header: { Text("Hidden Items") } footer: {
-   footnote([bar.preferences.enabled ? "Click the arrow in the menu bar to hide or show the items to the left of the divider. Hold Command and drag an icon, or the divider, to choose what is hidden." + (bar.preferences.alwaysHidden ? " Items left of the dashed divider only appear when you Option-click the arrow." : "") : "Adds an arrow to the menu bar that tucks away the icons you rarely need.", bar.notice].compactMap { $0 }.joined(separator: " "))
   }
   Section {
    Picker("Spacing", selection: Binding(get: { spacing }, set: { choice in if let choice, choice != spacing { choice.apply(); spacing = MenuBarSpacing.current; spacingChanged = true } })) {
@@ -444,5 +551,43 @@ struct MenuBarSettings: View {
   } header: { Text("Search") } footer: {
    footnote("Lists every menu bar item, hidden ones included, and opens the one you pick. Give it a shortcut in the Shortcuts tab.")
   }
+ }
+ @ViewBuilder private var hiding: some View {
+  Section {
+   Toggle("Hide Menu Bar Items", isOn: $bar.preferences.enabled)
+   if bar.preferences.enabled {
+    Toggle("Hide Again Automatically", isOn: $bar.preferences.autoHide)
+    if bar.preferences.autoHide { Picker("Hide After", selection: $bar.preferences.delay) { Text("5 Seconds").tag(5); Text("10 Seconds").tag(10); Text("15 Seconds").tag(15); Text("30 Seconds").tag(30); Text("1 Minute").tag(60) } }
+    Toggle("Show When the Pointer Is in the Menu Bar", isOn: $bar.preferences.hover)
+    Toggle("Always-Hidden Section", isOn: $bar.preferences.alwaysHidden)
+    Toggle("Show Dividers", isOn: $bar.preferences.dividers)
+   }
+  } header: { Text("Hidden Items") } footer: {
+   footnote([bar.preferences.enabled ? "Click the arrow in the menu bar to hide or show the items to the left of the divider. Hold Command and drag an icon, or the divider, to choose what is hidden." + (bar.preferences.alwaysHidden ? " Items left of the dashed divider only appear when you Option-click the arrow." : "") : "Adds an arrow to the menu bar that tucks away the icons you rarely need.", bar.notice].compactMap { $0 }.joined(separator: " "))
+  }
+  if bar.preferences.enabled {
+   Section {
+    Picker("Show Hidden Items", selection: $bar.preferences.show) { ForEach(MenuBarShow.allCases) { Text($0.title).tag($0) } }
+    if bar.preferences.show != .menuBar, !trusted { LabeledContent("The Bar Needs Accessibility") { Button("Allow…") { finder.requestAccess() } } }
+   } header: { Text("Notch and Crowded Menu Bars") } footer: {
+    footnote([Self.explanation(bar.preferences.show), bar.preferences.show != .menuBar && !trusted ? "Until Snapline has the Accessibility permission, the items show in the menu bar." : nil, Self.leftOut(finder.items.filter(\.crowded).count, arrow: finder.arrowCrowded)].compactMap { $0 }.joined(separator: " "))
+   }
+   // Coming back from System Settings is when the permission changes; the list of items says what does not fit right now.
+   .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in trusted = AXIsProcessTrusted(); finder.refresh() }
+   .onAppear { trusted = AXIsProcessTrusted(); finder.refresh() }
+  }
+ }
+ static func explanation(_ show: MenuBarShow) -> String {
+  switch show {
+  case .menuBar: return "macOS leaves out the icons that do not fit next to the notch of a MacBook, or next to a long row of menus. Hidden items shown in the menu bar can end up there."
+  case .shelf: return "The hidden items appear in a bar under the menu bar, and the menu bar itself stays as it is. Click an icon in the bar to open it."
+  case .automatic: return "The hidden items appear in the menu bar while it has room for them, and in a bar under it when it does not: next to the notch of a MacBook, or next to a long row of menus."
+  }
+ }
+ // What macOS is leaving out at the moment, if anything.
+ static func leftOut(_ count: Int, arrow: Bool) -> String? {
+  guard count > 0 || arrow else { return nil }
+  let icons = count == 1 ? "1 icon does" : "\(count) icons do"
+  return (count > 0 ? "Right now \(icons) not fit in the menu bar; the bar and Find a Menu Bar Item list what is missing." : "") + (arrow ? (count > 0 ? " " : "") + "Snapline's arrow is one of the things that do not fit. Use a shortcut or the viewfinder menu, or make room by dragging icons to the left of the divider." : "")
  }
 }

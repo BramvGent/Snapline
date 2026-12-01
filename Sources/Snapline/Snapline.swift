@@ -241,7 +241,7 @@ final class GlobalShortcuts {
  }
  func perform(_ action: String) {
   switch action {
-  case "MenuBar": MenuBarManager.shared.toggle()
+  case "MenuBar": if MenuBarManager.available { MenuBarManager.shared.toggle() }
   case "FindItem": MenuBarFinder.shared.toggle()
   default: capture(action)
   }
@@ -685,6 +685,7 @@ struct ContentView: View {
    if CommandLine.arguments.contains("--thumbnail"), let shot = s.shots.first { s.showPreview(shot,screen:nil,copied:true) }
    if CommandLine.arguments.contains("--selection") { AreaSelection.demo(demo,hover:CommandLine.arguments.contains("--hover")) }
    if CommandLine.arguments.contains("--finder") { MenuBarFinder.shared.open() }
+   if CommandLine.arguments.contains("--bar") { MenuBarShelf.shared.open(all:CommandLine.arguments.contains("--all")) }
   }; if CommandLine.arguments.contains("--history") { s.section = "History" }; if CommandLine.arguments.contains("--settings") { s.showSettings(CommandLine.arguments.firstIndex(of:"--tab").flatMap { CommandLine.arguments.dropFirst($0+1).first }.flatMap(SettingsTab.init)) }; if CommandLine.arguments.contains("--self-test") { selfTest() }; screenshotIfNeeded()  }
   .background(Group {
    Button(""){s.open()}.keyboardShortcut("o")
@@ -1095,7 +1096,9 @@ extension ContentView {
  check(MenuBarLayout().lengths(for:.hidden,normal:12) == (.shown,12,12) && MenuBarLayout(arrow:900,divider:870).lengths(for:.shown,normal:12) == (.shown,12,12))
  // Preferences saved before a setting existed still load, with the new setting at its default.
  let olderPreferences = try? JSONDecoder().decode(MenuBarPreferences.self,from:Data(#"{"enabled":false,"delay":30}"#.utf8))
- check(olderPreferences?.enabled == false && olderPreferences?.delay == 30 && olderPreferences?.dividers == true && olderPreferences?.alwaysHidden == false && olderPreferences?.hover == false)
+ check(olderPreferences?.enabled == false && olderPreferences?.delay == 30 && olderPreferences?.dividers == true && olderPreferences?.alwaysHidden == false && olderPreferences?.hover == false && olderPreferences?.show == .automatic)
+ let newerPreferences = try? JSONDecoder().decode(MenuBarPreferences.self,from:Data(#"{"show":"somewhere new","hover":true}"#.utf8)), chosenPreferences = try? JSONDecoder().decode(MenuBarPreferences.self,from:Data(#"{"show":"shelf"}"#.utf8))
+ check(newerPreferences?.show == .automatic && newerPreferences?.hover == true && chosenPreferences?.show == .shelf)
  // Icon spacing: the three choices map to the system values and back; anything else on the Mac counts as custom.
  check(MenuBarSpacing.matching(spacing:nil,padding:nil) == .standard && MenuBarSpacing.matching(spacing:10,padding:6) == .small && MenuBarSpacing.matching(spacing:6,padding:4) == .tiny && MenuBarSpacing.matching(spacing:12,padding:8) == nil)
  check(CaptureShortcut.defaults["MenuBar"] == nil && CaptureShortcut.defaults["FindItem"] == nil && CaptureShortcut.actions.count == 5 && CaptureShortcut.title("Fullscreen") == "Capture Screen")
@@ -1103,6 +1106,23 @@ extension ContentView {
  let spot = CGRect(x:-3700,y:0,width:40,height:24)
  check(MenuBarScanner.place(spot,divider:-3460,alwaysHidden:nil) == .hidden && MenuBarScanner.place(spot,divider:-3460,alwaysHidden:-3600) == .alwaysHidden && MenuBarScanner.place(CGRect(x:1700,y:0,width:30,height:24),divider:1500,alwaysHidden:1300) == .visible && MenuBarScanner.place(spot,divider:nil,alwaysHidden:nil) == .visible)
  check(MenuBarScanner.label(app:"Control Center",system:true,description:"Battery",title:"") == ("Battery","macOS") && MenuBarScanner.label(app:"Google Drive",system:false,description:"Google Drive",title:"") == ("Google Drive","") && MenuBarScanner.label(app:"Cotypist",system:false,description:"",title:"59") == ("Cotypist","59"))
+ // The room in the menu bar. One display, 1512 wide: a pushed divider, the arrow, six icons. macOS has left the arrow and two icons out (behind the notch).
+ func barWindow(_ x: CGFloat, _ width: CGFloat, _ on: Bool, y: CGFloat = 0) -> MenuBarRoom.Window { MenuBarRoom.Window(bounds:CGRect(x:x,y:y,width:width,height:37),onScreen:on) }
+ let display = CGRect(x:0,y:0,width:1512,height:982), external = CGRect(x:1512,y:-100,width:1920,height:1080)
+ let tucked = [barWindow(-4300,40,false),barWindow(-4260,5010,false)], cut = [barWindow(750,34,false),barWindow(784,40,false),barWindow(824,38,false)], fine = [barWindow(862,40,true),barWindow(902,36,true),barWindow(938,574,true)]
+ let elsewhere = [barWindow(3000,40,true,y:-100),barWindow(3040,392,true,y:-100),barWindow(-2000,40,false,y:-100)]
+ check(MenuBarRoom.crowded(tucked+cut+fine+elsewhere,screens:[display,external]) == cut && MenuBarRoom.crowded(tucked+fine+elsewhere,screens:[display,external]).isEmpty)
+ // A menu bar that is hidden as a whole (a full-screen app) has nothing left out, and neither has a row whose missing window is not at the left end.
+ check(MenuBarRoom.crowded((cut+fine).map { barWindow($0.bounds.minX,$0.bounds.width,false) },screens:[display]).isEmpty && MenuBarRoom.crowded([barWindow(862,40,true),barWindow(902,36,false),barWindow(938,574,true)],screens:[display]).isEmpty)
+ // An item is matched to its window by the middle of the frame Accessibility gives, on the right display's row, and never to a pushed divider.
+ check(MenuBarRoom.window(at:CGRect(x:788,y:6,width:44,height:24),in:tucked+cut+fine) == cut[1] && MenuBarRoom.window(at:CGRect(x:3004,y:-94,width:30,height:24),in:tucked+cut+fine+elsewhere) == elsewhere[0] && MenuBarRoom.window(at:CGRect(x:-1000,y:6,width:20,height:24),in:tucked+cut+fine) == nil)
+ check(MenuBarRoom.fits([40,36,38],chrome:60,room:174) && !MenuBarRoom.fits([40,36,38],chrome:60,room:173) && MenuBarRoom.fits([],chrome:60,room:60))
+ // The bar holds the hidden items and whatever macOS left out, in menu bar order, with the always-hidden ones only on request.
+ func barItem(_ id: String, _ x: CGFloat, _ place: MenuBarItem.Place, crowded: Bool = false) -> MenuBarItem { MenuBarItem(id:id,pid:0,name:id,detail:"",frame:CGRect(x:x,y:0,width:30,height:24),place:place,width:38,crowded:crowded,element:AXUIElementCreateSystemWide()) }
+ let barItems = [barItem("clock",1400,.visible),barItem("cut",790,.visible,crowded:true),barItem("b",-4100,.hidden),barItem("a",-4200,.hidden),barItem("deep",-9300,.alwaysHidden)]
+ check(MenuBarShelf.contents(barItems,all:false).map(\.id) == ["a","b","cut"] && MenuBarShelf.contents(barItems,all:true).map(\.id) == ["deep","a","b","cut"])
+ check(MenuBarShelf.size(for:MenuBarShelf.contents(barItems,all:true),limit:2000).width == 4*MenuBarShelf.cell.width+2*MenuBarShelf.gap+2*MenuBarShelf.inset && MenuBarShelf.size(for:MenuBarShelf.contents(barItems,all:true),limit:100).width == 100 && MenuBarShelf.size(for:[],limit:2000).width == 150)
+ check(MenuBarSettings.leftOut(0,arrow:false) == nil && MenuBarSettings.leftOut(1,arrow:false)?.hasPrefix("Right now 1 icon does not fit") == true && MenuBarSettings.leftOut(3,arrow:true)?.contains("3 icons do not fit") == true)
  // Area selection: an edge snaps only where it can be seen, as far as it can be seen, and a selection crops the right pixels of a Retina picture.
  let backWindow = CGRect(x:100,y:100,width:400,height:300), frontWindow = CGRect(x:300,y:50,width:400,height:200), stack = [frontWindow,backWindow]
  check(AreaSelection.snap(CGPoint(x:104,y:200),to:stack) == AreaSelection.Snap(point:CGPoint(x:100,y:200),vertical:100...400))
@@ -1121,6 +1141,7 @@ extension ContentView {
  print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, spotlight, counter notes, default capture flow, PNG clipboard")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
  print("PASS: menu bar hiding order checks, older preferences, icon spacing choices, finder places and names")
+ print("PASS: items left out for lack of room, items matched to windows, room needed, contents and size of the bar")
  print("PASS: area selection snapping to visible window edges, Retina crops, color under the pointer")
  NSApp.terminate(nil)
  }
@@ -1129,7 +1150,7 @@ extension ContentView {
   guard let idx = args.firstIndex(of:"--screenshot"), args.count > idx+1 else { return }
   DispatchQueue.main.asyncAfter(deadline:.now()+2.5) {
    let selection: NSWindow? = AreaSelection.current?.windows.first
-   guard let first = selection ?? MenuBarFinder.shared.panel ?? SettingsWindow.shared.visibleWindow ?? Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
+   guard let first = selection ?? MenuBarFinder.shared.panel ?? MenuBarShelf.shared.panel ?? SettingsWindow.shared.visibleWindow ?? Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
    let target = first.attachedSheet ?? first
    // The frame view rather than the content view, so the title bar and toolbar are part of the picture.
    guard let view = target.contentView?.superview ?? target.contentView, let rep = view.bitmapImageRepForCachingDisplay(in:view.bounds) else { NSApp.terminate(nil); return }
@@ -1327,7 +1348,7 @@ extension NSToolbarItem.Identifier {
   }
   menu.addItem(.separator())
   let bar = MenuBarManager.shared
-  if bar.preferences.enabled {
+  if MenuBarManager.available, bar.preferences.enabled {
    let item = NSMenuItem(title:bar.isHidden ? "Show Hidden Menu Bar Items" : "Hide Menu Bar Items",action:#selector(toggleMenuBarItems),keyEquivalent:"")
    item.target = self
    if let shortcut = studio.shortcuts["MenuBar"] { item.keyEquivalent = shortcut.key; item.keyEquivalentModifierMask = shortcut.flags }

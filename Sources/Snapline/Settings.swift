@@ -123,7 +123,7 @@ struct SettingsPane: View {
 
  @ViewBuilder var shortcuts: some View {
   Section {
-   ForEach(CaptureShortcut.actions, id: \.self) { action in
+   ForEach(CaptureShortcut.actions.filter { MenuBarManager.available || $0 != "MenuBar" }, id: \.self) { action in
     let title = CaptureShortcut.title(action), on = s.recording == action
     LabeledContent(title) {
      Button { s.recording = action; s.shortcutMessage = "Press a combination for \(title). Escape cancels." + (CaptureShortcut.defaults[action] == nil ? " Delete removes it." : "") } label: { Text(on ? "Type Shortcut" : s.shortcuts[action]?.label ?? "Record Shortcut").monospacedDigit().frame(minWidth: 96) }

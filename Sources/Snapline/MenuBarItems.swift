@@ -19,23 +19,30 @@ struct MenuBarItem: Identifiable {
  var icon: NSImage?
  var frame: CGRect
  var place: Place = .visible
+ // The room it takes in the menu bar, and whether macOS is leaving it out because there is none (behind the notch, or under a long menu).
+ var width: CGFloat = 0
+ var crowded = false
  let element: AXUIElement
 }
 
 enum MenuBarScanner {
- struct App { let pid: pid_t; let name: String; let bundle: String; let own: Bool }
+ // settled: running long enough that not having menu bar items now means it will not have them a moment from now either.
+ struct App { let pid: pid_t; let name: String; let bundle: String; let own: Bool; var settled = true }
  // The items found, and the left edges of Snapline's two dividers as seen in the same pass. Everything is measured by
  // Accessibility at one moment, so the positions compare directly whichever display the menu bar is on.
- struct Result { var items: [MenuBarItem] = []; var divider: CGFloat?; var alwaysHidden: CGFloat? }
+ // barless: the apps that have nothing in the menu bar, so the next pass can leave them alone. arrowCrowded: Snapline's own arrow is one of the items macOS is leaving out.
+ struct Result { var items: [MenuBarItem] = []; var divider: CGFloat?; var alwaysHidden: CGFloat?; var barless: Set<pid_t> = []; var arrowCrowded = false }
  // What the dividers call themselves to Accessibility (set in MenuBar.swift), so they can be told apart here.
  static let dividerLabel = "Snapline divider", alwaysHiddenLabel = "Snapline always-hidden divider"
  // The system's own items all come from Control Center, so its app icon says nothing. These are drawn as symbols instead.
  static let systemSymbols = ["com.apple.menuextra.sound": "speaker.wave.2", "com.apple.menuextra.battery": "battery.75percent", "com.apple.menuextra.clock": "clock", "com.apple.menuextra.controlcenter": "switch.2", "com.apple.menuextra.now-playing": "play.circle", "com.apple.menuextra.wifi": "wifi", "com.apple.menuextra.bluetooth": "dot.radiowaves.left.and.right", "com.apple.menuextra.focusmode": "moon", "com.apple.menuextra.display": "display", "com.apple.menuextra.spotlight": "magnifyingglass"]
 
- private static func value(_ element: AXUIElement, _ name: String) -> AnyObject? {
+ private static func value(_ element: AXUIElement, _ name: String, error: inout AXError) -> AnyObject? {
   var result: AnyObject?
-  return AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success ? result : nil
+  error = AXUIElementCopyAttributeValue(element, name as CFString, &result)
+  return error == .success ? result : nil
  }
+ private static func value(_ element: AXUIElement, _ name: String) -> AnyObject? { var error = AXError.success; return value(element, name, error: &error) }
  private static func text(_ element: AXUIElement, _ name: String) -> String { (value(element, name) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
  static func frame(_ element: AXUIElement) -> CGRect? {
   guard let position = value(element, kAXPositionAttribute as String), let size = value(element, kAXSizeAttribute as String), CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
@@ -52,24 +59,34 @@ enum MenuBarScanner {
 
  // Asks every running app for the items it has in the menu bar. Apps are asked in parallel, and one that does not answer
  // is given up on quickly, so a hung app cannot hold the list up. Safe to call off the main thread.
- static func scan(_ apps: [App]) -> Result {
+ // `screens` are the displays in the window list's coordinates (MenuBarRoom.screens), for telling which items macOS is leaving out.
+ static func scan(_ apps: [App], screens: [CGRect] = []) -> Result {
   AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
   var found = [[MenuBarItem]](repeating: [], count: apps.count)
   var result = Result()
+  var arrow: CGRect?
   let lock = NSLock()
   DispatchQueue.concurrentPerform(iterations: apps.count) { index in
    let app = apps[index]
-   guard let bar = value(AXUIElementCreateApplication(app.pid), "AXExtrasMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID(), let children = value(bar as! AXUIElement, kAXChildrenAttribute as String) as? [AXUIElement] else { return }
+   var error = AXError.success
+   guard let bar = value(AXUIElementCreateApplication(app.pid), "AXExtrasMenuBar", error: &error), CFGetTypeID(bar) == AXUIElementGetTypeID() else {
+    // An app that is merely busy (cannotComplete) is asked again next time; one that has no menu bar items is not.
+    if error != .cannotComplete, app.settled { lock.lock(); result.barless.insert(app.pid); lock.unlock() }
+    return
+   }
+   guard let children = value(bar as! AXUIElement, kAXChildrenAttribute as String) as? [AXUIElement] else { return }
    var items: [MenuBarItem] = []
    for (number, child) in children.enumerated() {
     // Control Center lists every module it could show; the ones not in the menu bar have no size.
     guard let frame = frame(child), frame.width > 0 else { continue }
     let description = text(child, kAXDescriptionAttribute as String), identifier = text(child, kAXIdentifierAttribute as String)
     // Of Snapline's own items only the viewfinder is something to find. The dividers say where the hidden sections begin.
-    if app.own, description != "Snapline" {
-     if description == dividerLabel || description == alwaysHiddenLabel { lock.lock(); if description == dividerLabel { result.divider = frame.minX } else { result.alwaysHidden = frame.minX }; lock.unlock() }
+    // A divider is never an item, whichever copy of Snapline it belongs to.
+    if description == dividerLabel || description == alwaysHiddenLabel {
+     if app.own { lock.lock(); if description == dividerLabel { result.divider = frame.minX } else { result.alwaysHidden = frame.minX }; lock.unlock() }
      continue
     }
+    if app.own, description != "Snapline" { lock.lock(); arrow = frame; lock.unlock(); continue }
     let system = app.bundle == "com.apple.controlcenter" || app.bundle == "com.apple.systemuiserver"
     let label = label(app: app.name, system: system, description: description, title: text(child, kAXTitleAttribute as String))
     items.append(MenuBarItem(id: "\(app.pid)-\(number)", pid: app.pid, name: label.name, detail: label.detail, symbol: system ? systemSymbols[identifier] ?? "menubar.rectangle" : nil, frame: frame, element: child))
@@ -77,7 +94,16 @@ enum MenuBarScanner {
    lock.lock(); found[index] = items; lock.unlock()
   }
   result.items = found.flatMap { $0 }
-  for index in result.items.indices { result.items[index].place = place(result.items[index].frame, divider: result.divider, alwaysHidden: result.alwaysHidden) }
+  let windows = MenuBarRoom.windows(), crowded = MenuBarRoom.crowded(windows, screens: screens)
+  for index in result.items.indices {
+   let frame = result.items[index].frame
+   result.items[index].place = place(frame, divider: result.divider, alwaysHidden: result.alwaysHidden)
+   // Apps report their items a little narrower or wider than the room macOS gives them; the window is what counts.
+   let window = MenuBarRoom.window(at: frame, in: windows)
+   result.items[index].width = window?.bounds.width ?? frame.width + 8
+   result.items[index].crowded = window.map(crowded.contains) ?? false
+  }
+  result.arrowCrowded = arrow.flatMap { MenuBarRoom.window(at: $0, in: windows) }.map(crowded.contains) ?? false
   return result
  }
  // Which side of Snapline's dividers an item is on.
@@ -97,7 +123,11 @@ final class FinderPanel: NSPanel { override var canBecomeKey: Bool { true } }
  @Published var selection: String?
  @Published private(set) var trusted = AXIsProcessTrusted()
  @Published private(set) var scanning = false
+ // Snapline's own arrow is behind the notch or under a menu. Said in Settings, since the arrow cannot say it itself.
+ @Published private(set) var arrowCrowded = false
  private(set) var panel: NSPanel?
+ private var barless: Set<pid_t> = [], barlessSince = Date.distantPast
+ private var waiting: [() -> Void] = []
  private var keys: Any?
  static let size = NSSize(width: 340, height: 400)
 
@@ -105,7 +135,12 @@ final class FinderPanel: NSPanel { override var canBecomeKey: Bool { true } }
  var shown: [MenuBarItem] {
   let words = query.lowercased().split(separator: " ")
   return items.filter { item in let text = (item.name + " " + item.detail).lowercased(); return words.allSatisfy { text.contains($0) } }
-   .sorted { ($0.place.rawValue, $0.frame.minX) < ($1.place.rawValue, $1.frame.minX) }
+   .sorted { ($0.crowded ? 0 : $0.place.rawValue, $0.frame.minX) < ($1.crowded ? 0 : $1.place.rawValue, $1.frame.minX) }
+ }
+ // Whether the menu bar has room for the hidden items next to everything already in it. `chrome` is the room Snapline's own arrow and dividers take.
+ // With nothing listed yet the answer is yes: the items are tried in the menu bar, and MenuBarManager looks afterwards whether they all made it.
+ func fits(all: Bool, chrome: CGFloat, room: CGFloat) -> Bool {
+  items.isEmpty || MenuBarRoom.fits(items.filter { all || $0.place != .alwaysHidden }.map(\.width), chrome: chrome, room: room)
  }
 
  func toggle() { if panel == nil { open() } else { close() } }
@@ -162,25 +197,42 @@ final class FinderPanel: NSPanel { override var canBecomeKey: Bool { true } }
  }
 
  func refresh(then done: (() -> Void)? = nil) {
-  guard trusted, !scanning else { done?(); return }
+  trusted = AXIsProcessTrusted()
+  guard trusted else { done?(); return }
+  if let done { waiting.append(done) }
+  guard !scanning else { return }
   scanning = true
-  let own = ProcessInfo.processInfo.processIdentifier
-  let apps = NSWorkspace.shared.runningApplications.map { MenuBarScanner.App(pid: $0.processIdentifier, name: $0.localizedName ?? "", bundle: $0.bundleIdentifier ?? "", own: $0.processIdentifier == own) }
+  let own = ProcessInfo.processInfo.processIdentifier, now = Date()
+  // Most apps have nothing in the menu bar. Once known, they are left alone for two minutes, which makes the passes in between quick.
+  if now.timeIntervalSince(barlessSince) > 120 { barless = []; barlessSince = now }
+  // The pictures for --screenshot are taken by a copy that has no arrow of its own; it goes by the dividers of the Snapline that is installed.
+  let borrowed = CommandLine.arguments.contains("--demo")
+  let apps = NSWorkspace.shared.runningApplications.filter { !barless.contains($0.processIdentifier) }.map {
+   MenuBarScanner.App(pid: $0.processIdentifier, name: $0.localizedName ?? "", bundle: $0.bundleIdentifier ?? "", own: $0.processIdentifier == own || (borrowed && $0.bundleIdentifier == "com.bramvgent.snapline"), settled: now.timeIntervalSince($0.launchDate ?? .distantPast) > 30)
+  }
+  let screens = MenuBarRoom.screens()
   DispatchQueue.global(qos: .userInitiated).async {
-   var found = MenuBarScanner.scan(apps).items
+   let result = MenuBarScanner.scan(apps, screens: screens)
+   var found = result.items
    DispatchQueue.main.async {
     for index in found.indices where found[index].symbol == nil { found[index].icon = NSRunningApplication(processIdentifier: found[index].pid)?.icon }
     self.items = found
+    self.arrowCrowded = result.arrowCrowded
+    self.barless.formUnion(result.barless)
     self.scanning = false
     if self.shown.first(where: { $0.id == self.selection }) == nil { self.selection = self.shown.first?.id }
-    done?()
+    let callbacks = self.waiting
+    self.waiting = []
+    callbacks.forEach { $0() }
    }
   }
  }
 
  // Opens the item's menu, the way a click on it would. A hidden item is brought into view first and tucked away again when its menu closes.
+ // An item macOS has left out for lack of room needs no moving: pressed, its menu opens where the icon would have been.
  func activate(_ item: MenuBarItem) {
   close()
+  MenuBarShelf.shared.close()
   let bar = MenuBarManager.shared
   let reveal = (item.place == .hidden && bar.reveal == .hidden) || (item.place == .alwaysHidden && bar.reveal != .all)
   if reveal { bar.revealTemporarily(all: item.place == .alwaysHidden) }
@@ -203,10 +255,17 @@ final class FinderPanel: NSPanel { override var canBecomeKey: Bool { true } }
   DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
    let began = Date()
    self.refresh {
-    for item in self.shown { print("\(item.place) | \(item.name)\(item.detail.isEmpty ? "" : " (\(item.detail.prefix(40)))") | x \(Int(item.frame.minX)), \(Int(item.frame.width)) wide") }
+    for item in self.shown { print("\(item.crowded ? "does not fit" : "\(item.place)") | \(item.name)\(item.detail.isEmpty ? "" : " (\(item.detail.prefix(40)))") | x \(Int(item.frame.minX)), takes \(Int(item.width))") }
     print(String(format: "%d items in %.2f seconds", self.items.count, Date().timeIntervalSince(began)))
-    fflush(stdout)
-    exit(self.items.isEmpty ? 1 : 0)
+    // A second pass skips the apps that turned out to have nothing in the menu bar; this is the speed the bar gets.
+    let again = Date()
+    self.refresh {
+     let screen = NSScreen.main, room = MenuBarRoom.available(on: screen), chrome = MenuBarManager.shared.chromeWidth(all: false)
+     print(String(format: "again in %.2f seconds", Date().timeIntervalSince(again)))
+     print("room on \(screen?.localizedName ?? "the screen"): \(Int(room)), needed with the hidden items shown: \(Int(self.items.filter { $0.place != .alwaysHidden }.reduce(chrome) { $0 + $1.width })), fits \(self.fits(all: false, chrome: chrome, room: room)), arrow left out \(self.arrowCrowded)")
+     fflush(stdout)
+     exit(self.items.isEmpty ? 1 : 0)
+    }
    }
   }
  }
@@ -257,9 +316,9 @@ struct MenuBarFinderView: View {
     Text(item.name).lineLimit(1)
     if !item.detail.isEmpty { Text(item.detail).foregroundStyle(on ? Color.white.opacity(0.75) : Color.secondary).lineLimit(1).truncationMode(.tail) }
     Spacer(minLength: 6)
-    if item.place != .visible { Text(item.place == .hidden ? "Hidden" : "Always Hidden").font(.caption).foregroundStyle(on ? Color.white.opacity(0.75) : Color.secondary).fixedSize() }
+    if item.crowded || item.place != .visible { Text(item.crowded ? "Does Not Fit" : item.place == .hidden ? "Hidden" : "Always Hidden").font(.caption).foregroundStyle(on ? Color.white.opacity(0.75) : Color.secondary).fixedSize() }
    }.padding(.horizontal, 8).frame(height: 32)
     .background(on ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous)).contentShape(Rectangle())
-  }.buttonStyle(.plain).accessibilityLabel(item.name + (item.place == .visible ? "" : ", hidden"))
+  }.buttonStyle(.plain).accessibilityLabel(item.name + (item.crowded ? ", does not fit in the menu bar" : item.place == .visible ? "" : ", hidden"))
  }
 }
