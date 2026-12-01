@@ -189,10 +189,18 @@ final class GlobalShortcuts {
   let width = CGFloat(workflow.thumbnailWidth)
   let panel = NSPanel(contentRect: NSRect(x:0,y:0,width:width,height:210), styleMask:[.borderless,.nonactivatingPanel], backing:.buffered, defer:false)
   panel.isReleasedWhenClosed = false; panel.level = .floating; panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]; panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = true
-  panel.contentView = NSHostingView(rootView: CapturePreview(image:thumbnail(shot), studio:self, captureID:shot.id, edit:{ [weak self] in self?.showEditor(shot.id) }, copy:{ [weak self] done in self?.select(shot.id); self?.copy(completion:done) }, save:{ [weak self] in self?.showEditor(shot.id); self?.save() }, dismiss:{ [weak self] in self?.dismissPreview() }))
+  let drag = CaptureDragSurface(click:{ [weak self] in self?.showEditor(shot.id) }, export:{ [weak self] in self?.makeDragExport(shot.id) }, started:{ [weak self] in
+   self?.previewDismissal?.cancel(); self?.previewDismissal = nil
+  }, ended:{ [weak self, weak panel] success in
+   guard let self, let panel, self.preview === panel else { return }
+   if success { self.dismissPreview() } else { self.schedulePreviewDismissal() }
+  })
+  panel.contentView = NSHostingView(rootView: CapturePreview(image:thumbnail(shot), studio:self, captureID:shot.id, drag:drag, edit:{ [weak self] in self?.showEditor(shot.id) }, copy:{ [weak self] done in self?.select(shot.id); self?.copy(completion:done) }, save:{ [weak self] in self?.showEditor(shot.id); self?.save() }, dismiss:{ [weak self] in self?.dismissPreview() }))
   let frame = (screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:1200,height:800)
   panel.setFrameOrigin(NSPoint(x:workflow.corner.contains("right") ? frame.maxX-width-20 : frame.minX+20, y:workflow.corner.contains("Top") ? frame.maxY-230 : frame.minY+20))
-  preview = panel; panel.orderFrontRegardless()
+  preview = panel; panel.orderFrontRegardless(); schedulePreviewDismissal()
+ }
+ func schedulePreviewDismissal() {
   if workflow.duration > 0 { let work = DispatchWorkItem { [weak self] in self?.dismissPreview() }; previewDismissal = work; DispatchQueue.main.asyncAfter(deadline:.now()+Double(workflow.duration),execute:work) }
  }
  // Quick markup: right after a capture the screen pauses behind a dimmed, blurred backdrop with the capture and the tool dock in front.
@@ -852,7 +860,7 @@ struct SidebarView: View {
   }
  }
  func row(_ shot: Shot) -> some View {
-  HStack(spacing:8) {
+  let content = HStack(spacing:8) {
    Image(nsImage:s.thumbnail(shot)).resizable().interpolation(.high).aspectRatio(contentMode:.fit).frame(width:40,height:28).background(Color.primary.opacity(0.06))
     .clipShape(RoundedRectangle(cornerRadius:4,style:.continuous)).overlay(RoundedRectangle(cornerRadius:4,style:.continuous).strokeBorder(Color.primary.opacity(0.14),lineWidth:0.5))
    VStack(alignment:.leading,spacing:1) {
@@ -862,8 +870,11 @@ struct SidebarView: View {
    }
    Spacer(minLength:0)
    if shot.savedURL == nil { Circle().fill(Color.orange).frame(width:6,height:6).help("No PNG exported").accessibilityLabel("No PNG exported") }
-  }.padding(.vertical,2)
-  .contextMenu {
+  }.padding(.vertical,2).contentShape(Rectangle())
+  return Group {
+   if renaming == shot.id { content }
+   else { content.onDrag { s.makeDragExport(shot.id)?.itemProvider() ?? NSItemProvider() } }
+  }.contextMenu {
    Button("Rename") { renaming = shot.id; DispatchQueue.main.async { nameFocused = true } }
    Button("Delete",role:.destructive) { s.remove(shot.id) }
   }
@@ -1000,7 +1011,7 @@ struct ContentView: View {
     Image(nsImage:s.thumbnail(shot)).resizable().interpolation(.high).aspectRatio(contentMode:.fit).shadow(color:.black.opacity(0.18),radius:3,y:1).padding(12).frame(height:150).frame(maxWidth:.infinity)
      .background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:10,style:.continuous))
      .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(on ? Color.accentColor : Color.clear,lineWidth:3)).contentShape(Rectangle())
-   }.buttonStyle(.plain).help("Open in the editor")
+   }.buttonStyle(.plain).overlay { CaptureDragSurface(click:{ s.select(shot.id) },export:{ s.makeDragExport(shot.id) }) }.help("Open in the editor")
    VStack(alignment:.leading,spacing:2) {
     TextField("Name",text:s.nameBinding(shot.id)).textFieldStyle(.plain).font(.system(size:13,weight:.medium)).help("Click to rename")
     (Text(shot.date,style:.time) + Text(verbatim:"  ·  \(Int(shot.size.width)) × \(Int(shot.size.height))" + (shot.savedURL == nil ? "  ·  No PNG" : ""))).font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
@@ -1297,6 +1308,7 @@ struct CapturePreview: View {
  @ObservedObject var studio: Studio
  var captureID: UUID
  private var copied: Bool { studio.autoCopiedShot == captureID }
+ var drag: CaptureDragSurface
  @State private var copiedAgain = false
  var edit: () -> Void
  var copy: (@escaping (Bool) -> Void) -> Void
@@ -1310,7 +1322,7 @@ struct CapturePreview: View {
     Spacer()
     Button(action:dismiss){ Image(systemName:"xmark.circle.fill").font(.system(size:14)).foregroundStyle(.secondary).frame(width:20,height:20).contentShape(Rectangle()) }.buttonStyle(.plain).help("Dismiss").accessibilityLabel("Dismiss thumbnail")
    }.font(.system(size:11,weight:.medium))
-   Button(action:edit) { Image(nsImage:image).resizable().aspectRatio(contentMode:.fit).frame(maxWidth:.infinity).frame(height:125).background(Color.black.opacity(0.3)).clipShape(RoundedRectangle(cornerRadius:6,style:.continuous)).contentShape(Rectangle()) }.buttonStyle(.plain).help("Open capture to annotate and draw")
+   Button(action:edit) { Image(nsImage:image).resizable().aspectRatio(contentMode:.fit).frame(maxWidth:.infinity).frame(height:125).background(Color.black.opacity(0.3)).clipShape(RoundedRectangle(cornerRadius:6,style:.continuous)).contentShape(Rectangle()) }.buttonStyle(.plain).overlay { drag }.help("Open capture to annotate and draw")
    HStack(spacing:6) { Button("Edit",action:edit);Button("Copy"){copy { copiedAgain = $0 }};Button("Save…",action:save);Spacer(minLength:0) }.controlSize(.small)
   }.padding(10).frame(maxWidth:.infinity,maxHeight:.infinity).background(BlurBackdrop(radius:14)).clipShape(RoundedRectangle(cornerRadius:14,style:.continuous))
    .overlay(RoundedRectangle(cornerRadius:14,style:.continuous).strokeBorder(Color.white.opacity(0.16),lineWidth:1)).preferredColorScheme(.dark)
@@ -1533,11 +1545,55 @@ extension ContentView {
   check(AreaStyle.sample(picture,x:0,y:0,pixels:picture.dataProvider?.data)?.hex == "#FF3B30" && AreaStyle.sample(picture,x:1,y:0,pixels:picture.dataProvider?.data)?.hex == "#007AFF" && AreaStyle.sample(picture,x:1,y:0,pixels:nil)?.hex == "#007AFF")
  }
  check(AreaSelection.pixelRect(CGRect(x:10,y:20,width:100,height:50),in:CGSize(width:1000,height:600),pixels:CGSize(width:2000,height:1200)) == CGRect(x:20,y:1060,width:200,height:100))
- guard failures == 0 else { fflush(stdout); exit(1) }
+ // Both drag payloads carry the flattened file, even when another capture is selected.
+ s.add(base,name:"../Review: notes.PNG")
+ let dragID = s.selected!
+ s.commit([counter]); s.editingNote = counter.id; s.noteDraft = "Draft note"
+ let selectedExport = s.makeDragExport(dragID)
+ check(s.editingNote == nil && s.marks.first?.note == "Draft note")
+ let expected = Studio.pngData(s.render(base,marks:s.marks))
+ check(expected != nil && selectedExport?.png == expected)
+ s.add(base,name:"Other capture")
+ let otherID = s.selected
+ if let export = s.makeDragExport(dragID) {
+  let item = export.pasteboardItem()
+  let provider = export.itemProvider()
+  check(export.url.lastPathComponent == "-Review- notes.png")
+  check(item.string(forType:.fileURL) == export.url.absoluteString && item.data(forType:.png) == expected)
+  check(export.png == expected && (try? Data(contentsOf:export.url)) == expected && s.selected == otherID)
+  check(provider.suggestedName == "-Review- notes")
+  check(provider.hasItemConformingToTypeIdentifier(NSPasteboard.PasteboardType.fileURL.rawValue) && provider.hasItemConformingToTypeIdentifier(NSPasteboard.PasteboardType.png.rawValue))
+ } else { check(false) }
+ check(DragExport.filename(" ... ") == "Capture.png" && DragExport.filename("Desktop.png") == "Desktop.png")
+ check(DragExport.filename(String(repeating:"界",count:100)).utf8.count <= 244)
+ // A capture only in history is flattened from its stored original, read without evicting the open capture's cached image.
+ let dragRoot = FileManager.default.temporaryDirectory.appendingPathComponent("Snapline-Drag-Test-\(UUID())")
+ let dragStore = HistoryStore(root:dragRoot)
+ let (dragSample, _) = renderSample(width:400,height:240)
+ let openShot = Shot(image:dragSample,name:"Open"), storedShot = Shot(image:dragSample,name:"Stored",marks:[counter,Mark(tool:"aqi.medium",start:CGPoint(x:0.1,y:0.1),end:CGPoint(x:0.6,y:0.7),width:6)])
+ if (try? dragStore.write(HistoryRecord(openShot),original:dragSample)) != nil, (try? dragStore.write(HistoryRecord(storedShot),original:dragSample)) != nil {
+  let restored = dragStore.load(.forever)
+  if let open = restored.first(where:{ $0.id == openShot.id }), let stored = restored.first(where:{ $0.id == storedShot.id }) {
+   let openImage = open.detachedImage!
+   Shot.adopt(openImage,directory:open.directory!)
+   s.shots.append(contentsOf:[open,stored])
+   let export = s.makeDragExport(stored.id)
+   let reference = Studio.pngData(s.render(NSImage(contentsOf:stored.directory!.appendingPathComponent("original.png")).map { $0.size = stored.size; return $0 }!,marks:stored.marks))
+   check(stored.original == nil && export != nil && export?.png == reference && s.selected == otherID)
+   let pixels = export.flatMap { NSBitmapImageRep(data:$0.png) }
+   let canvas = s.noteLayout(stored.size,marks:stored.marks).canvas
+   check(pixels?.pixelsWide == Int((canvas.width*2).rounded()) && pixels?.pixelsHigh == Int((canvas.height*2).rounded()) && stored.size == NSSize(width:200,height:120))
+   check(open.image === openImage)
+   s.shots.removeAll { $0.id == open.id || $0.id == stored.id }
+  } else { check(false) }
+ } else { check(false) }
+ Shot.clearImageCaches(); try? dragStore.clear()
+ guard failures == 0 else { DragExport.cleanUp(); fflush(stdout); exit(1) }
  print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, spotlight, counter notes, default capture flow, ordered PNG clipboard and byte-identical preview tiles, stored and in-memory previews")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
  print("PASS: menu bar hiding order checks, older preferences, icon spacing choices, finder places and names")
  print("PASS: items left out for lack of room, items matched to windows, room needed, contents and size of the bar")
+ print("PASS: drag export filename, file URL and PNG payloads, per-capture flattening, and stored captures flattened from disk")
  print("PASS: area selection snapping to visible window edges, Retina crops, color under the pointer")
  NSApp.terminate(nil)
  }
@@ -1571,6 +1627,7 @@ extension NSToolbarItem.Identifier {
   guard let event = NSAppleEventManager.shared().currentAppleEvent, event.eventID == kAEOpenApplication else { return false }
   return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
  }
+ func applicationWillTerminate(_ notification: Notification) { DragExport.cleanUp() }
  func applicationWillFinishLaunching(_ notification: Notification) {
   // Snapline lives in the menu bar: no Dock icon and no entry in the app switcher.
   NSApp.setActivationPolicy(.accessory)
