@@ -344,7 +344,35 @@ final class GlobalShortcuts {
   dismissPreview(); dismissMarkup(); markupRestore = nil
   status = preferences.delay > 0 ? "Capturing \(mode.lowercased()) in \(preferences.delay) seconds…" : "Preparing \(mode.lowercased()) capture…"
   let windows = NSApp.windows.filter { $0.isVisible }; windows.forEach {$0.orderOut(nil)}
-  DispatchQueue.main.asyncAfter(deadline: .now() + Double(preferences.delay) + 0.4) {
+  // What happens to the picture is the same however it was taken. An area capture reports the display it was made on.
+  let deliver: (NSImage?, NSScreen?, String?) -> Void = { captured, display, failure in
+   let screen = display ?? screen
+   self.capturing = false
+   if let image = captured {
+    self.add(image, name: "\(mode) capture")
+    let copied = preferences.copyAutomatically && self.copy()
+    if self.workflow.sound { NSSound(named:"Pop")?.play() }
+    if preferences.destination == "Editor", let id = self.selected { self.showEditor(id) }
+    else if preferences.destination == "Markup", let id = self.selected {
+     // When finished, hand focus back to wherever you were: the Snapline windows you had open, or the app you were in.
+     self.showMarkup(id,screen:screen,autoCopy:preferences.copyAutomatically,restore:{ [weak self] in
+      if wasActive { windows.forEach { $0.orderFront(nil) }; self?.editorWindow?.makeKeyAndOrderFront(nil) } else { NSApp.deactivate(); previousApp?.activate(options:[]) }
+     })
+    }
+    else {
+     if wasActive { NSApp.deactivate() } else { previousApp?.activate(options:[]) }
+     self.status = copied ? "Copied to clipboard. Click the thumbnail to edit." : "Capture added to this session"
+     if preferences.destination == "Thumbnail", let shot = self.shots.first { self.showPreview(shot,screen:screen,copied:copied) }
+    }
+   } else {
+    windows.forEach { $0.orderFront(nil) }
+    // Area selection activates Snapline, so a cancelled capture hands the keyboard back to the app you were in.
+    if wasActive { self.editorWindow?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true) } else { previousApp?.activate(options:[]) }
+    self.status = failure ?? "No image captured. Press Escape to cancel area or window selection."
+   }
+  }
+  // The system screenshot tool: window picking, the full screen, and area selection where Snapline's own is not available.
+  let system = {
    let temp = FileManager.default.temporaryDirectory.appendingPathComponent("Snapline-\(UUID()).png")
    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
    var arguments = mode == "Area" ? ["-i","-s"] : mode == "Window" ? ["-i","-w"] : ["-m"]
@@ -357,28 +385,18 @@ final class GlobalShortcuts {
     catch { failure = error.localizedDescription }
     DispatchQueue.main.async {
      defer { try? FileManager.default.removeItem(at: temp) }
-     self.capturing = false
-     if failure == nil, let image = NSImage(contentsOf: temp) {
-      self.add(image, name: "\(mode) capture")
-      let copied = preferences.copyAutomatically && self.copy()
-      if self.workflow.sound { NSSound(named:"Pop")?.play() }
-      if preferences.destination == "Editor", let id = self.selected { self.showEditor(id) }
-      else if preferences.destination == "Markup", let id = self.selected {
-       // When finished, hand focus back to wherever you were: the Snapline windows you had open, or the app you were in.
-       self.showMarkup(id,screen:screen,autoCopy:preferences.copyAutomatically,restore:{ [weak self] in
-        if wasActive { windows.forEach { $0.orderFront(nil) }; self?.editorWindow?.makeKeyAndOrderFront(nil) } else { NSApp.deactivate(); previousApp?.activate(options:[]) }
-       })
-      }
-      else {
-       if wasActive { NSApp.deactivate() } else { previousApp?.activate(options:[]) }
-       self.status = copied ? "Copied to clipboard. Click the thumbnail to edit." : "Capture added to this session"
-       if preferences.destination == "Thumbnail", let shot = self.shots.first { self.showPreview(shot,screen:screen,copied:copied) }
-      }
-     } else {
-      windows.forEach { $0.orderFront(nil) }
-      if wasActive { self.editorWindow?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true) }
-      self.status = failure ?? "No image captured. Press Escape to cancel area or window selection."
-     }
+     deliver(failure == nil ? NSImage(contentsOf: temp) : nil, nil, failure)
+    }
+   }
+  }
+  DispatchQueue.main.asyncAfter(deadline: .now() + Double(preferences.delay) + 0.4) {
+   // Area freezes the screen and uses Snapline's own crosshair and loupe (AreaSelection.swift).
+   guard mode == "Area", #available(macOS 14.0, *) else { system(); return }
+   AreaSelection.begin(includeCursor: preferences.includeCursor) { outcome in
+    switch outcome {
+    case .captured(let image, let display): deliver(image, display, nil)
+    case .cancelled: deliver(nil, nil, "Capture cancelled")
+    case .unavailable: system()
     }
    }
   }
@@ -665,6 +683,7 @@ struct ContentView: View {
    s.commit([Mark(tool:"rectangle",start:CGPoint(x:0.07,y:0.23),end:CGPoint(x:0.84,y:0.39),tint:blue,width:4),Mark(tool:"arrow.up.right",start:CGPoint(x:0.5,y:0.72),end:CGPoint(x:0.35,y:0.43),tint:red,width:5),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.62),end:CGPoint(x:0.14,y:0.62),text:"1",tint:red,note:"Note goes here"),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.74),end:CGPoint(x:0.14,y:0.74),text:"2",tint:red),Mark(tool:"pencil",start:CGPoint(x:0.62,y:0.6),end:CGPoint(x:0.62,y:0.6),points:[CGPoint(x:0.62,y:0.6),CGPoint(x:0.7,y:0.56),CGPoint(x:0.78,y:0.6),CGPoint(x:0.8,y:0.7),CGPoint(x:0.74,y:0.78),CGPoint(x:0.64,y:0.78),CGPoint(x:0.59,y:0.7),CGPoint(x:0.63,y:0.61)],tint:red,width:4)])
    if CommandLine.arguments.contains("--markup"), let id = s.selected { s.showMarkup(id,screen:nil,autoCopy:false,restore:nil) }
    if CommandLine.arguments.contains("--thumbnail"), let shot = s.shots.first { s.showPreview(shot,screen:nil,copied:true) }
+   if CommandLine.arguments.contains("--selection") { AreaSelection.demo(demo,hover:CommandLine.arguments.contains("--hover")) }
    if CommandLine.arguments.contains("--finder") { MenuBarFinder.shared.open() }
   }; if CommandLine.arguments.contains("--history") { s.section = "History" }; if CommandLine.arguments.contains("--settings") { s.showSettings(CommandLine.arguments.firstIndex(of:"--tab").flatMap { CommandLine.arguments.dropFirst($0+1).first }.flatMap(SettingsTab.init)) }; if CommandLine.arguments.contains("--self-test") { selfTest() }; screenshotIfNeeded()  }
   .background(Group {
@@ -1084,17 +1103,33 @@ extension ContentView {
  let spot = CGRect(x:-3700,y:0,width:40,height:24)
  check(MenuBarScanner.place(spot,divider:-3460,alwaysHidden:nil) == .hidden && MenuBarScanner.place(spot,divider:-3460,alwaysHidden:-3600) == .alwaysHidden && MenuBarScanner.place(CGRect(x:1700,y:0,width:30,height:24),divider:1500,alwaysHidden:1300) == .visible && MenuBarScanner.place(spot,divider:nil,alwaysHidden:nil) == .visible)
  check(MenuBarScanner.label(app:"Control Center",system:true,description:"Battery",title:"") == ("Battery","macOS") && MenuBarScanner.label(app:"Google Drive",system:false,description:"Google Drive",title:"") == ("Google Drive","") && MenuBarScanner.label(app:"Cotypist",system:false,description:"",title:"59") == ("Cotypist","59"))
+ // Area selection: an edge snaps only where it can be seen, as far as it can be seen, and a selection crops the right pixels of a Retina picture.
+ let backWindow = CGRect(x:100,y:100,width:400,height:300), frontWindow = CGRect(x:300,y:50,width:400,height:200), stack = [frontWindow,backWindow]
+ check(AreaSelection.snap(CGPoint(x:104,y:200),to:stack) == AreaSelection.Snap(point:CGPoint(x:100,y:200),vertical:100...400))
+ check(AreaSelection.snap(CGPoint(x:497,y:150),to:stack).vertical == nil && AreaSelection.snap(CGPoint(x:200,y:103),to:stack).horizontal == 100...300)
+ check(AreaSelection.snap(CGPoint(x:400,y:396),to:stack) == AreaSelection.Snap(point:CGPoint(x:400,y:400),horizontal:100...500) && AreaSelection.snap(CGPoint(x:200,y:200),to:stack) == AreaSelection.Snap(point:CGPoint(x:200,y:200)))
+ // The color under the pointer reads the same from BGRA bytes (what ScreenCaptureKit returns), RGBA bytes, and by drawing.
+ for info in [CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue, CGImageAlphaInfo.premultipliedLast.rawValue] {
+  let context = CGContext(data:nil,width:2,height:1,bitsPerComponent:8,bytesPerRow:8,space:CGColorSpace(name:CGColorSpace.sRGB)!,bitmapInfo:info)!
+  context.setFillColor(CGColor(srgbRed:1,green:59/255,blue:48/255,alpha:1)); context.fill(CGRect(x:0,y:0,width:1,height:1))
+  context.setFillColor(CGColor(srgbRed:0,green:122/255,blue:1,alpha:1)); context.fill(CGRect(x:1,y:0,width:1,height:1))
+  let picture = context.makeImage()!
+  check(AreaStyle.sample(picture,x:0,y:0,pixels:picture.dataProvider?.data)?.hex == "#FF3B30" && AreaStyle.sample(picture,x:1,y:0,pixels:picture.dataProvider?.data)?.hex == "#007AFF" && AreaStyle.sample(picture,x:1,y:0,pixels:nil)?.hex == "#007AFF")
+ }
+ check(AreaSelection.pixelRect(CGRect(x:10,y:20,width:100,height:50),in:CGSize(width:1000,height:600),pixels:CGSize(width:2000,height:1200)) == CGRect(x:20,y:1060,width:200,height:100))
  guard failures == 0 else { fflush(stdout); exit(1) }
  print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, spotlight, counter notes, default capture flow, PNG clipboard")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
  print("PASS: menu bar hiding order checks, older preferences, icon spacing choices, finder places and names")
+ print("PASS: area selection snapping to visible window edges, Retina crops, color under the pointer")
  NSApp.terminate(nil)
  }
  func screenshotIfNeeded() {
   let args = CommandLine.arguments
   guard let idx = args.firstIndex(of:"--screenshot"), args.count > idx+1 else { return }
   DispatchQueue.main.asyncAfter(deadline:.now()+2.5) {
-   guard let first = MenuBarFinder.shared.panel ?? SettingsWindow.shared.visibleWindow ?? Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
+   let selection: NSWindow? = AreaSelection.current?.windows.first
+   guard let first = selection ?? MenuBarFinder.shared.panel ?? SettingsWindow.shared.visibleWindow ?? Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
    let target = first.attachedSheet ?? first
    // The frame view rather than the content view, so the title bar and toolbar are part of the picture.
    guard let view = target.contentView?.superview ?? target.contentView, let rep = view.bitmapImageRepForCachingDisplay(in:view.bounds) else { NSApp.terminate(nil); return }

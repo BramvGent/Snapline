@@ -28,6 +28,8 @@ In the menu bar, next to the viewfinder icon, sit the parts that hide other icon
 
 Quick markup and the floating thumbnail are always dark, like the system's own screenshot controls, because they sit on top of whatever is on screen rather than inside a window.
 
+Area capture is Snapline's own, not the system crosshair. When it starts, every display is photographed and shown frozen behind the overlay, lightly shaded, so nothing on screen changes while you frame it and the capture is a crop of that picture. The crosshair is two white hairlines with a soft dark edge that run the full width and height of the display (the snap lines, drawn out from the pointer when the overlay opens), with short heavier ticks around a small gap at the pointer. Corners land on whole points. Near a visible window edge or the bottom of the menu bar, the crosshair snaps to it: that line and the visible run of the edge turn the accent color. Command turns snapping off. Dragging darkens everything outside the selection, which gets a hairline outline and viewfinder brackets just outside its corners. Beside the pointer, on the side away from the selection, sits the loupe: 16 by 16 points at 9 points each, unsmoothed, on a point grid, with the crosshair through the middle; under it the position (or the size while dragging) in tabular digits, and the color under the pointer as a swatch and sRGB hex code. A strip of key hints (Space, Shift, Option, Command, arrows, Escape) shows near the bottom for three seconds. Check it with `--demo --selection --screenshot shots/selection.png`, and `--hover` for the moment before the drag. macOS 13 keeps the system crosshair.
+
 ## Tokens
 
 | Token | Source | Use |
@@ -54,5 +56,7 @@ San Francisco throughout, at the sizes the system text styles give. Buttons, men
     .build/debug/Snapline --demo --settings --tab capture --screenshot shots/settings.png
     .build/debug/Snapline --demo --markup --screenshot shots/markup.png
     .build/debug/Snapline --demo --thumbnail --screenshot shots/thumbnail.png
+    .build/debug/Snapline --demo --selection --screenshot shots/selection.png
+    .build/debug/Snapline --demo --selection --hover --screenshot shots/selection-hover.png
 
 Add `--dark` to any of these to check the dark appearance without changing the system setting. The picture is drawn from the view tree, so materials come out flat (the sidebar and tool bar are translucent on screen), and controls show their accent color only while the window is frontmost.
