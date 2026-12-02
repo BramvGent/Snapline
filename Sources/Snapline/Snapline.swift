@@ -39,7 +39,7 @@ struct Shot: Identifiable {
  }
  var image: NSImage? { load("original.png",cache:Self.originals) }
  var thumbnail: NSImage { load("thumbnail.png",cache:Self.previews) ?? NSImage(size:NSSize(width:40,height:28)) }
- // For one-off work on a capture that is not open (drag export): reads the original without evicting the open capture's image.
+ // Read an original for export without evicting the open capture's image.
  var detachedImage: NSImage? {
   guard let url = directory?.appendingPathComponent("original.png") else { return original }
   if let image = Self.originals.object(forKey:url as NSURL) { return image }
@@ -143,7 +143,7 @@ final class GlobalShortcuts {
  @Published var marks: [Mark] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}), shots[i].marks != marks { shots[i].marks = marks; historyChanged(shots[i]) } } }
  @Published var redoMarks: [[Mark]] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].redo = redoMarks } } }
  @Published var tool = "arrow.up.right"
- @Published var section = "Workspace"
+ @Published var section = "Workspace" { didSet { if section != "History" { clearCaptureSelection() } } }
  @Published var status = "Ready"
  // True while the Settings window is open; setting it opens or closes the window (Settings.swift).
  @Published var settings = false { didSet { if !settings { recording = nil }; SettingsWindow.shared.sync(open: settings) } }
@@ -189,7 +189,7 @@ final class GlobalShortcuts {
   let width = CGFloat(workflow.thumbnailWidth)
   let panel = NSPanel(contentRect: NSRect(x:0,y:0,width:width,height:210), styleMask:[.borderless,.nonactivatingPanel], backing:.buffered, defer:false)
   panel.isReleasedWhenClosed = false; panel.level = .floating; panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary]; panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = true
-  let drag = CaptureDragSurface(click:{ [weak self] in self?.showEditor(shot.id) }, export:{ [weak self] in self?.makeDragExport(shot.id) }, started:{ [weak self] in
+  let drag = CaptureDragSurface(click:{ [weak self] _ in self?.showEditor(shot.id) }, export:{ [weak self] in self?.makeDragExport(shot.id) }, started:{ [weak self] in
    self?.previewDismissal?.cancel(); self?.previewDismissal = nil
   }, ended:{ [weak self, weak panel] success in
    guard let self, let panel, self.preview === panel else { return }
@@ -296,7 +296,44 @@ final class GlobalShortcuts {
  @Published var shortcuts = CaptureShortcut.defaults
  @Published var recording: String? { didSet { if recording != nil { globalShortcuts.clear() } else { _ = globalShortcuts.register(shortcuts) } } }
  @Published var shortcutMessage = "Click a shortcut, then press a new combination. Escape cancels."
- @Published var search = ""
+ @Published var search = "" { didSet { pruneCaptureSelection() } }
+ @Published private(set) var captureSelection: Set<UUID> = []
+ private var captureSelectionAnchor: UUID?
+ var visibleCaptures: [Shot] { shots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) } }
+ func clearCaptureSelection() {
+  if !captureSelection.isEmpty { captureSelection.removeAll() }
+  captureSelectionAnchor = nil
+ }
+ func selectAllCaptures() {
+  let ids = visibleCaptures.map(\.id)
+  captureSelection = Set(ids)
+  captureSelectionAnchor = ids.first
+ }
+ private func pruneCaptureSelection() {
+  guard !captureSelection.isEmpty || captureSelectionAnchor != nil else { return }
+  let visibleIDs = Set(visibleCaptures.map(\.id))
+  let remaining = captureSelection.intersection(visibleIDs)
+  if remaining != captureSelection { captureSelection = remaining }
+  if let anchor = captureSelectionAnchor, !visibleIDs.contains(anchor) { captureSelectionAnchor = nil }
+ }
+ func toggleCaptureSelection(_ id: UUID) {
+  if captureSelection.remove(id) == nil { captureSelection.insert(id) }
+  captureSelectionAnchor = id
+ }
+ func clickCapture(_ id: UUID, modifiers: NSEvent.ModifierFlags) {
+  if modifiers.contains(.shift) {
+   let ids = visibleCaptures.map(\.id)
+   guard let end = ids.firstIndex(of:id) else { return }
+   let start = captureSelectionAnchor.flatMap { ids.firstIndex(of:$0) } ?? end
+   captureSelectionAnchor = ids[start]
+   let range = ids[min(start,end)...max(start,end)]
+   captureSelection = modifiers.contains(.command) ? captureSelection.union(range) : Set(range)
+  } else if modifiers.contains(.command) {
+   toggleCaptureSelection(id)
+  } else {
+   select(id)
+  }
+ }
  let globalShortcuts = GlobalShortcuts()
  var keyMonitor: Any?
  init() {
@@ -358,6 +395,10 @@ final class GlobalShortcuts {
     if self.updateShortcuts(proposed) { self.recording = nil; self.shortcutMessage = "Shortcut saved. Works in every app." }; return nil
    }
    if self.settingsFocused { return event }
+   if self.section == "History", let window = NSApp.keyWindow, window === self.editorWindow, !(window.firstResponder is NSTextView) {
+    if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "a" { self.selectAllCaptures(); return nil }
+    if flags.isEmpty, event.keyCode == 53, !self.captureSelection.isEmpty { self.clearCaptureSelection(); return nil }
+   }
    if flags.isEmpty, self.section == "Workspace", self.image != nil, let window = NSApp.keyWindow, window === self.editorWindow || window === self.markup, !(window.firstResponder is NSTextView) {
     if event.keyCode == 51 || event.keyCode == 117 { if self.selectedMark != nil { self.deleteMark(); return nil } }
     else if event.keyCode == 53 { if self.selectedMark != nil { self.selectedMark = nil; return nil } }
@@ -373,10 +414,28 @@ final class GlobalShortcuts {
   }
  }
  func nameBinding(_ id: UUID) -> Binding<String> {
-  Binding(get:{ self.shots.first(where:{$0.id == id})?.name ?? "" },set:{ name in if let i = self.shots.firstIndex(where:{$0.id == id}) { self.shots[i].name = name; self.historyChanged(self.shots[i]) } })
+  Binding(get:{ self.shots.first(where:{$0.id == id})?.name ?? "" },set:{ name in
+   if let i = self.shots.firstIndex(where:{$0.id == id}) {
+    self.shots[i].name = name
+    self.historyChanged(self.shots[i])
+    self.pruneCaptureSelection()
+   }
+  })
  }
  func select(_ id: UUID) { finishNote(); guard let shot = shots.first(where: {$0.id == id}) else { return }; selected = id; marks = shot.marks; redoMarks = shot.redo; undoStates = shot.undo; selectedMark = nil; section = "Workspace" }
- func remove(_ id: UUID) { finishNote(); thumbnails[id] = nil; if autoCopiedShot == id { autoCopiedShot = nil }; shots.removeAll {$0.id == id}; deleteFromHistory(id); if selected == id { selected = nil; marks = []; redoMarks = []; if let next = shots.first { select(next.id) } }; status = "Capture removed from history" }
+ func remove(_ id: UUID) {
+  finishNote()
+  thumbnails[id] = nil
+  if autoCopiedShot == id { autoCopiedShot = nil }
+  shots.removeAll { $0.id == id }
+  pruneCaptureSelection()
+  deleteFromHistory(id)
+  if selected == id {
+   selected = nil; selectedMark = nil; marks = []; undoStates = []; redoMarks = []
+   if section != "History", let next = shots.first { select(next.id) }
+  }
+  status = "Capture removed from history"
+ }
  // While you type in a field (search, a capture name, a note), Command-V pastes text there instead of adding an image.
  func paste() { if let field = NSApp.keyWindow?.firstResponder as? NSTextView { field.paste(nil); return }; guard let im = NSImage(pasteboard: .general) else { status = "No image on the clipboard"; return }; add(im, name: "Clipboard image") }
  func undo() { if let previous = undoStates.popLast() { redoMarks.append(marks); marks = previous; selectedMark = nil; lastStyleEdit = nil } }
@@ -488,6 +547,11 @@ final class GlobalShortcuts {
  func output(extra: Mark? = nil) -> NSImage? {
  guard let im = image else { return nil }
  return render(im, marks: marks.filter { $0.id != extra?.id } + (extra.map { [$0] } ?? []), cache:resources(im))
+ }
+ func renderCapture(_ shot: Shot) -> NSImage? {
+  let open = shot.id == selected
+  guard let source = open ? shot.image : shot.detachedImage else { return nil }
+  return render(source,marks:shot.marks,cache:open ? resources(source) : nil)
  }
  // Numbered notes are listed in a white column to the right of the image, so they never cover the capture.
  static let noteStyle: [NSAttributedString.Key: Any] = [.font:NSFont.systemFont(ofSize:17),.foregroundColor:NSColor(calibratedWhite:0.08,alpha:1)]
@@ -692,7 +756,7 @@ final class GlobalShortcuts {
  private struct ExportBitmap: @unchecked Sendable { let value: NSBitmapImageRep }
  private var clipboardRequest = UUID()
  private let exportQueue = DispatchQueue(label:"Snapline PNG",qos:.userInitiated)
- private func encode(_ image: NSImage, writeTo url: URL? = nil, completion: @escaping (Result<Data, Error>) -> Void) {
+ private func encode<T>(_ image: NSImage, deliver: @escaping (Data) throws -> T, completion: @escaping (Result<T, Error>) -> Void) {
   guard let bitmap = image.representations.first as? NSBitmapImageRep else {
    completion(.failure(CocoaError(.fileWriteUnknown))); return
   }
@@ -700,25 +764,105 @@ final class GlobalShortcuts {
   exportQueue.async {
    let result = Result {
     guard let data = input.value.representation(using:.png,properties:[:]) else { throw CocoaError(.fileWriteUnknown) }
-    if let url { try data.write(to:url,options:.atomic) }
-    return data
+    return try deliver(data)
    }
    DispatchQueue.main.async { completion(result) }
   }
  }
+ private func recordExport(_ id: UUID, to url: URL) {
+  guard let i = shots.firstIndex(where: { $0.id == id }) else { return }
+  shots[i].savedURL = url
+  historyChanged(shots[i])
+ }
+ @Published private(set) var savingCaptures = false
+ var canSaveCurrentView: Bool {
+  section == "History" ? !captureSelection.isEmpty && !savingCaptures : image != nil
+ }
+ func saveCurrentView() {
+  if section == "History" { saveSelectedCaptures() } else { save() }
+ }
  func save() {
-  guard let im = flattened() else { return }
-  let id = selected
+  guard let im = flattened(), let id = selected else { return }
   let p = NSSavePanel(); p.allowedContentTypes = [.png]
   p.nameFieldStringValue = "Snapline-\(Int(Date().timeIntervalSince1970)).png"
   guard p.runModal() == .OK, let url = p.url else { return }
   status = "Saving PNG…"
-  encode(im,writeTo:url) { result in
+  encode(im,deliver:{ try $0.write(to:url,options:.atomic) }) { result in
    switch result {
    case .success:
-    if let i = self.shots.firstIndex(where: { $0.id == id }) { self.shots[i].savedURL = url; self.historyChanged(self.shots[i]) }
+    self.recordExport(id,to:url)
     self.status = "Saved to \(url.path)"
    case .failure(let error): self.status = error.localizedDescription
+   }
+  }
+ }
+ private func saveSelectedCaptures() {
+  guard canSaveCurrentView else { return }
+  finishNote()
+  let captures = visibleCaptures.filter { captureSelection.contains($0.id) }
+  guard !captures.isEmpty else { return }
+  let panel = NSOpenPanel()
+  panel.canChooseFiles = false
+  panel.canChooseDirectories = true
+  panel.canCreateDirectories = true
+  panel.prompt = "Save"
+  panel.message = "Choose a folder for the selected captures."
+  guard panel.runModal() == .OK, let directory = panel.url else { return }
+  savingCaptures = true
+  status = captures.count == 1 ? "Saving 1 PNG…" : "Saving \(captures.count) PNGs…"
+  exportCaptures(captures,to:directory) { saved, firstError in
+   self.savingCaptures = false
+   if let firstError {
+    self.status = "Saved \(saved) of \(captures.count) captures. \(firstError)"
+   } else {
+    self.status = saved == 1 ? "Saved 1 capture to \(directory.path)" : "Saved \(saved) captures to \(directory.path)"
+   }
+  }
+ }
+ func exportCaptures(_ captures: [Shot], to directory: URL, completion: @escaping (Int, String?) -> Void) {
+  var pending = captures.makeIterator()
+  var saved = 0
+  var firstError: String?
+  // Keep at most one flattened capture in memory while this batch is encoding.
+  func next() {
+   while let shot = pending.next() {
+    guard let image = renderCapture(shot) else {
+     if firstError == nil { firstError = "\(shot.name): Original image unavailable." }
+     continue
+    }
+    let filename = DragExport.filename(shot.name)
+    encode(image,deliver:{ try Studio.writeNewPNG($0,filename:filename,to:directory) }) { result in
+     switch result {
+     case .success(let url):
+      saved += 1
+      self.recordExport(shot.id,to:url)
+     case .failure(let error):
+      if firstError == nil { firstError = "\(shot.name): \(error.localizedDescription)" }
+     }
+     next()
+    }
+    return
+   }
+   completion(saved,firstError)
+  }
+  next()
+ }
+ nonisolated private static func writeNewPNG(_ data: Data, filename: String, to directory: URL) throws -> URL {
+  let files = FileManager.default
+  // Stage the complete PNG in the chosen folder so each move can safely try the next available name.
+  let temporary = directory.appendingPathComponent(".snapline-\(UUID().uuidString)")
+  try data.write(to:temporary,options:.atomic)
+  defer { try? files.removeItem(at:temporary) }
+  let stem = String(filename.dropLast(4))
+  var number = 1
+  while true {
+   let name = number == 1 ? filename : "\(stem) \(number).png"
+   let destination = directory.appendingPathComponent(name)
+   do {
+    try files.moveItem(at:temporary,to:destination)
+    return destination
+   } catch let error as CocoaError where error.code == .fileWriteFileExists {
+    number += 1
    }
   }
  }
@@ -727,7 +871,7 @@ final class GlobalShortcuts {
   let request = UUID(); clipboardRequest = request
   guard let im = flattened() else { completion(false); return }
   status = "Preparing PNG…"
-  encode(im) { result in
+  encode(im,deliver:{ $0 }) { result in
    guard self.clipboardRequest == request else { completion(false); return }
    guard case .success(let png) = result else { self.status = "Could not encode PNG"; completion(false); return }
    pasteboard.clearContents()
@@ -902,7 +1046,7 @@ struct ContentView: View {
   .background(Group {
    Button(""){s.open()}.keyboardShortcut("o")
    Button(""){s.paste()}.keyboardShortcut("v")
-   Button(""){s.save()}.keyboardShortcut("s").disabled(s.image == nil)
+   Button(""){s.saveCurrentView()}.keyboardShortcut("s").disabled(!s.canSaveCurrentView)
    Button(""){s.undo()}.keyboardShortcut("z").disabled(s.undoStates.isEmpty)
    Button(""){s.redo()}.keyboardShortcut("z",modifiers:[.command,.shift]).disabled(s.redoMarks.isEmpty)
    Button(""){s.settings = true}.keyboardShortcut(",")
@@ -988,7 +1132,7 @@ struct ContentView: View {
 
  // MARK: All Captures
  var history: some View {
-  let shown = s.shots.filter { s.search.isEmpty || $0.name.localizedCaseInsensitiveContains(s.search) }
+  let shown = s.visibleCaptures
   return Group {
    if s.shots.isEmpty {
     Placeholder(symbol:"photo.on.rectangle.angled",title:"No Captures",message:"Take a capture or open an image, and it shows up here.") {
@@ -1002,16 +1146,49 @@ struct ContentView: View {
      Text(s.historyRetention == .untilQuit ? "Captures in history are cleared when you quit." : "Choose how long captures stay in Settings > General.").font(.system(size:11)).foregroundStyle(.secondary).padding(.bottom,20)
     }
    }
-  }.frame(maxWidth:.infinity,maxHeight:.infinity).background(fieldBackground)
+  }
+  .frame(maxWidth:.infinity,maxHeight:.infinity).background(fieldBackground)
+  .safeAreaInset(edge:.bottom,spacing:0) {
+   VStack(spacing:0) {
+    Divider()
+    HStack(spacing:12) {
+     Text(s.status).lineLimit(1).truncationMode(.tail).help(s.status)
+      .font(.system(size:11)).foregroundStyle(.secondary)
+     Spacer(minLength:8)
+     if !shown.isEmpty {
+      if !s.captureSelection.isEmpty {
+       Text("\(s.captureSelection.count) selected").monospacedDigit().foregroundStyle(.secondary)
+       Button("Clear Selection") { s.clearCaptureSelection() }
+      }
+      if s.captureSelection.count < shown.count {
+       Button("Select All") { s.selectAllCaptures() }.help("Select all visible captures (⌘A)")
+      }
+      Button("Save Selected…") { s.saveCurrentView() }
+       .disabled(!s.canSaveCurrentView).help("Save selected captures as PNGs (⌘S)")
+     }
+    }.controlSize(.small).padding(.horizontal,12).padding(.vertical,8).background(windowBackground)
+   }
+  }
  }
  func historyCard(_ shot: Shot) -> some View {
-  let on = shot.id == s.selected
+  let on = s.captureSelection.contains(shot.id)
   return VStack(alignment:.leading,spacing:8) {
-   Button { s.select(shot.id) } label: {
-    Image(nsImage:s.thumbnail(shot)).resizable().interpolation(.high).aspectRatio(contentMode:.fit).shadow(color:.black.opacity(0.18),radius:3,y:1).padding(12).frame(height:150).frame(maxWidth:.infinity)
-     .background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:10,style:.continuous))
-     .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(on ? Color.accentColor : Color.clear,lineWidth:3)).contentShape(Rectangle())
-   }.buttonStyle(.plain).overlay { CaptureDragSurface(click:{ s.select(shot.id) },export:{ s.makeDragExport(shot.id) }) }.help("Open in the editor")
+   ZStack(alignment:.topTrailing) {
+    Button { s.select(shot.id) } label: {
+     Image(nsImage:s.thumbnail(shot)).resizable().interpolation(.high).aspectRatio(contentMode:.fit).shadow(color:.black.opacity(0.18),radius:3,y:1).padding(12).frame(height:150).frame(maxWidth:.infinity)
+      .background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:10,style:.continuous))
+      .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(on ? Color.accentColor : Color.clear,lineWidth:3)).contentShape(Rectangle())
+    }.buttonStyle(.plain)
+     .overlay { CaptureDragSurface(click:{ s.clickCapture(shot.id,modifiers:$0) },export:{ s.makeDragExport(shot.id) }) }
+     .accessibilityLabel("Open \(shot.name.isEmpty ? "Untitled" : shot.name) in the editor")
+     .help("Click to open, Command-click to select, or Shift-click to select a range")
+    Toggle("Select \(shot.name.isEmpty ? "Untitled" : shot.name)",isOn:Binding(
+     get:{ s.captureSelection.contains(shot.id) },
+     set:{ if $0 != s.captureSelection.contains(shot.id) { s.toggleCaptureSelection(shot.id) } }
+    )).toggleStyle(.checkbox).labelsHidden()
+     .help(on ? "Deselect capture" : "Select capture")
+     .padding(4).background(.regularMaterial,in:RoundedRectangle(cornerRadius:5)).padding(8)
+   }
    VStack(alignment:.leading,spacing:2) {
     TextField("Name",text:s.nameBinding(shot.id)).textFieldStyle(.plain).font(.system(size:13,weight:.medium)).help("Click to rename")
     (Text(shot.date,style:.time) + Text(verbatim:"  ·  \(Int(shot.size.width)) × \(Int(shot.size.height))" + (shot.savedURL == nil ? "  ·  No PNG" : ""))).font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
@@ -1380,7 +1557,19 @@ extension ContentView {
  s.commit([Mark(tool:"rectangle",start:.zero,end:CGPoint(x:1,y:1))])
  s.undo(); check(s.marks.isEmpty && s.redoMarks.count == 1)
  s.add(image,name:"Second"); check(s.redoMarks.isEmpty)
- s.select(first); check(s.redoMarks.count == 1); s.redo(); check(s.marks.count == 1)
+ let secondID = s.selected!
+ s.section = "History"
+ s.clickCapture(first,modifiers:.command)
+ s.clickCapture(secondID,modifiers:.shift)
+ check(s.captureSelection == [first,secondID] && s.selected == secondID && s.canSaveCurrentView)
+ s.search = "second"
+ check(s.captureSelection == [secondID])
+ s.search = ""
+ s.selectAllCaptures()
+ check(s.captureSelection == [first,secondID])
+ s.clickCapture(first,modifiers:[])
+ check(s.section == "Workspace" && s.captureSelection.isEmpty && s.redoMarks.count == 1)
+ s.redo(); check(s.marks.count == 1)
  s.select(s.shots[0].id); check(s.marks.isEmpty)
  s.select(first); check(s.marks.count == 1)
  s.remove(first); check(s.shots.count == 1 && s.image != nil)
@@ -1584,6 +1773,30 @@ extension ContentView {
    let canvas = s.noteLayout(stored.size,marks:stored.marks).canvas
    check(pixels?.pixelsWide == Int((canvas.width*2).rounded()) && pixels?.pixelsHigh == Int((canvas.height*2).rounded()) && stored.size == NSSize(width:200,height:120))
    check(open.image === openImage)
+   // Batch export flattens stored captures, continues past a missing image, and preserves existing files.
+   let destination = dragRoot.appendingPathComponent("Batch",isDirectory:true)
+   let existing = destination.appendingPathComponent("Review.png")
+   let existingData = Data("Existing file".utf8)
+   do {
+    try FileManager.default.createDirectory(at:destination,withIntermediateDirectories:true)
+    try existingData.write(to:existing)
+    var firstExport = stored, secondExport = open
+    firstExport.name = "Review"
+    secondExport.name = "Review"
+    let missing = Shot(image:nil,name:"Missing")
+    var result: (saved: Int, error: String?)?
+    s.exportCaptures([firstExport,missing,secondExport],to:destination) { result = ($0,$1) }
+    let deadline = Date().addingTimeInterval(5)
+    while result == nil && Date() < deadline { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
+    let firstURL = destination.appendingPathComponent("Review 2.png")
+    let secondURL = destination.appendingPathComponent("Review 3.png")
+    check(result?.saved == 2 && result?.error?.contains("Missing") == true && s.selected == otherID)
+    check((try? Data(contentsOf:existing)) == existingData && (try? Data(contentsOf:firstURL)) == reference)
+    check((try? Data(contentsOf:secondURL)) == Studio.pngData(s.render(openImage,marks:open.marks)))
+    check(s.shots.first { $0.id == stored.id }?.savedURL?.path == firstURL.path)
+    check(s.shots.first { $0.id == open.id }?.savedURL?.path == secondURL.path)
+    check((try? FileManager.default.contentsOfDirectory(atPath:destination.path).sorted()) == ["Review 2.png","Review 3.png","Review.png"])
+   } catch { check(false) }
    s.shots.removeAll { $0.id == open.id || $0.id == stored.id }
   } else { check(false) }
  } else { check(false) }
@@ -1594,6 +1807,7 @@ extension ContentView {
  print("PASS: menu bar hiding order checks, older preferences, icon spacing choices, finder places and names")
  print("PASS: items left out for lack of room, items matched to windows, room needed, contents and size of the bar")
  print("PASS: drag export filename, file URL and PNG payloads, per-capture flattening, and stored captures flattened from disk")
+ print("PASS: gallery selection, filtered selection, batch PNG flattening, filename collisions, and partial export recovery")
  print("PASS: area selection snapping to visible window edges, Retina crops, color under the pointer")
  NSApp.terminate(nil)
  }
@@ -1755,7 +1969,10 @@ extension NSToolbarItem.Identifier {
    return !studio.capturing
   }
   switch item.itemIdentifier {
-  case .copyImage, .saveImage: return studio.image != nil && studio.section != "History"
+  case .copyImage: return studio.section != "History" && studio.image != nil
+  case .saveImage:
+   item.toolTip = studio.section == "History" ? "Save Selected Captures (⌘S)" : toolbarItems[.saveImage]?.tip
+   return studio.canSaveCurrentView
   case .inspector: return studio.section != "History"
   default: return true
   }
@@ -1766,7 +1983,7 @@ extension NSToolbarItem.Identifier {
   switch sender.itemIdentifier {
   case .openImage: studio.open()
   case .copyImage: studio.copy()
-  case .saveImage: studio.save()
+  case .saveImage: studio.saveCurrentView()
   case .inspector: withAnimation(.easeInOut(duration: 0.2)) { studio.inspector.toggle() }
   default: break
   }

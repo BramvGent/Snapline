@@ -58,11 +58,9 @@ extension Studio {
  func makeDragExport(_ id: UUID) -> DragExport? {
   if id == selected { finishNote() }
   guard let shot = shots.first(where:{$0.id == id}) else { return nil }
-  // The open capture reuses the editor's render cache. Any other capture is read on its own (from disk if it is only in history),
-  // so the open capture's image stays cached. Encoding stays synchronous: the drop needs the file when the drag begins.
-  let open = id == selected
-  guard let source = open ? image : shot.detachedImage else { status = "This capture's image could not be loaded"; return nil }
-  guard let png = Studio.pngData(render(source,marks:shot.marks,cache:open ? resources(source) : nil)) else { return nil }
+  // The drop needs the file when the drag begins.
+  guard let image = renderCapture(shot) else { status = "This capture's image could not be loaded"; return nil }
+  guard let png = Studio.pngData(image) else { return nil }
   do { return try DragExport(png:png,name:shot.name) }
   catch { status = error.localizedDescription; return nil }
  }
@@ -70,7 +68,7 @@ extension Studio {
 
 // Accept the first click even when another app is active over the floating panel.
 struct CaptureDragSurface: NSViewRepresentable {
- var click: () -> Void
+ var click: (NSEvent.ModifierFlags) -> Void
  var export: () -> DragExport?
  var started: () -> Void = {}
  var ended: (Bool) -> Void = { _ in }
@@ -81,13 +79,14 @@ struct CaptureDragSurface: NSViewRepresentable {
  final class Surface: NSView, NSDraggingSource {
   var actions: CaptureDragSurface?
   private var press: NSPoint?
+  private var modifiers: NSEvent.ModifierFlags = []
   private var attempted = false
 
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-  override func mouseDown(with event: NSEvent) { press = event.locationInWindow; attempted = false }
+  override func mouseDown(with event: NSEvent) { press = event.locationInWindow; modifiers = event.modifierFlags; attempted = false }
   override func mouseUp(with event: NSEvent) {
    defer { press = nil }
-   if press != nil, !attempted, bounds.contains(convert(event.locationInWindow,from:nil)) { actions?.click() }
+   if press != nil, !attempted, bounds.contains(convert(event.locationInWindow,from:nil)) { actions?.click(modifiers) }
   }
   override func mouseDragged(with event: NSEvent) {
    guard let press, !attempted, let actions else { return }

@@ -203,6 +203,7 @@ extension Studio {
   dismissPreview(); dismissMarkup(); markupRestore = nil; Shot.clearImageCaches(); resetRenderCaches()
   for pin in pins { pin.close() }; pins = []
   selected = nil; selectedMark = nil; shots = []; marks = []; undoStates = []; redoMarks = []
+  clearCaptureSelection()
   guard let historyStore else { return }
   historyStore.queue.async {
    do { try historyStore.clear() }
