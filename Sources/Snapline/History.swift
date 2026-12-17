@@ -24,10 +24,11 @@ struct HistoryMark: Codable, Sendable {
  var rgba: [CGFloat]
  var width: CGFloat
  var note: String
+ var counterDiameter: CGFloat?
 
  init(_ mark: Mark) {
   id = mark.id; tool = mark.tool; start = mark.start; end = mark.end
-  text = mark.text; points = mark.points; width = mark.width; note = mark.note
+  text = mark.text; points = mark.points; width = mark.width; note = mark.note; counterDiameter = mark.counterDiameter
   let color = mark.tint.usingColorSpace(.extendedSRGB) ?? .systemPurple.usingColorSpace(.extendedSRGB)!
   rgba = [color.redComponent, color.greenComponent, color.blueComponent, color.alphaComponent]
  }
@@ -35,7 +36,7 @@ struct HistoryMark: Codable, Sendable {
  var mark: Mark? {
   guard rgba.count == 4 else { return nil }
   return Mark(id:id,tool:tool,start:start,end:end,text:text,points:points,
-              tint:NSColor(srgbRed:rgba[0],green:rgba[1],blue:rgba[2],alpha:rgba[3]),width:width,note:note)
+              tint:NSColor(srgbRed:rgba[0],green:rgba[1],blue:rgba[2],alpha:rgba[3]),width:width,note:note,counterDiameter:counterDiameter)
  }
 }
 

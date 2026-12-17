@@ -6,8 +6,11 @@ import Vision
 import CoreImage.CIFilterBuiltins
 import Carbon
 
-struct Mark: Identifiable, Equatable { let id: UUID; var tool: String; var start: CGPoint; var end: CGPoint; var text: String = "Note"; var points: [CGPoint] = []; var tint: NSColor = .systemPurple; var width: CGFloat = 4; var note: String = ""; init(id: UUID = UUID(), tool: String, start: CGPoint, end: CGPoint, text: String = "Note", points: [CGPoint] = [], tint: NSColor = .systemPurple, width: CGFloat = 4, note: String = "") {
- self.id = id; self.tool = tool; self.start = start; self.end = end; self.text = text; self.points = points; self.tint = tint; self.width = width; self.note = note
+struct Mark: Identifiable, Equatable { let id: UUID; var tool: String; var start: CGPoint; var end: CGPoint; var text: String = "Note"; var points: [CGPoint] = []; var tint: NSColor = .systemPurple; var width: CGFloat = 4; var note: String = ""; var counterDiameter: CGFloat?
+ var badgeDiameter: CGFloat { counterDiameter ?? 32 }
+ var editsInline: Bool { tool == "textformat" || tool == "number.circle" }
+ init(id: UUID = UUID(), tool: String, start: CGPoint, end: CGPoint, text: String = "Note", points: [CGPoint] = [], tint: NSColor = .systemPurple, width: CGFloat = 4, note: String = "", counterDiameter: CGFloat? = nil) {
+ self.id = id; self.tool = tool; self.start = start; self.end = end; self.text = text; self.points = points; self.tint = tint; self.width = width; self.note = note; self.counterDiameter = counterDiameter
 } }
 struct Shot: Identifiable {
  let id: UUID
@@ -234,11 +237,22 @@ final class GlobalShortcuts {
  }
  func editFromMarkup() { guard let id = selected else { return }; markupRestore = nil; dismissMarkup(); showEditor(id) }
  func saveFromMarkup() { markupRestore = nil; dismissMarkup(); if let id = selected { showEditor(id) }; save() }
- @Published var selectedMark: UUID?
+ @Published var selectedMark: UUID? { didSet { if selectedMark != oldValue { lastStyleEdit = nil } } }
+ var activeMark: Mark? { marks.first { $0.id == selectedMark } }
+ func chooseTool(_ tool: String) {
+  finishNote()
+  if tool != self.tool && tool != "cursorarrow" { selectedMark = nil }
+  self.tool = tool
+ }
  // The number note or text being typed. Kept here rather than in the canvas, so copying, saving, pinning or switching captures
  // commits what is in the open box instead of leaving it out of the image.
  @Published var editingNote: UUID?
  @Published var noteDraft = ""
+ func beginNote(_ mark: Mark) {
+  guard mark.editsInline, mark.id != editingNote else { return }
+  finishNote()
+  selectedMark = mark.id; noteDraft = mark.tool == "textformat" ? mark.text : mark.note; editingNote = mark.id
+ }
  // While you type, the canvas previews the text or note live.
  var noteBeingEdited: Mark? {
   guard var m = marks.first(where:{$0.id == editingNote}) else { return nil }
@@ -270,11 +284,13 @@ final class GlobalShortcuts {
   var next = marks; change(&next[i])
   // Spotlights share one dimmed layer, so changing the width of one sets how dark it is for all of them.
   if next[i].tool == "flashlight.on.fill" { for j in next.indices where next[j].tool == "flashlight.on.fill" { next[j].width = next[i].width } }
+  guard next != marks else { return }
   if let last = lastStyleEdit, last.id == id, Date().timeIntervalSince(last.at) < 1.2, !undoStates.isEmpty { marks = next } else { commit(next) }
   lastStyleEdit = (id, Date())
  }
  func deleteMark() {
-  guard let id = selectedMark else { return }
+  guard let id = activeMark?.id else { return }
+  if editingNote == id { editingNote = nil }
   var next = marks.filter {$0.id != id}
   // Close the gap so the remaining numbers stay 1, 2, 3 and the next one placed does not repeat.
   let order = next.indices.filter { next[$0].tool == "number.circle" }.sorted { (Int(next[$0].text) ?? 0) < (Int(next[$1].text) ?? 0) }
@@ -289,10 +305,24 @@ final class GlobalShortcuts {
    for row in noteLayout(im.size,marks:marks).rows { if p.y >= top-8 && p.y <= top+row.height+8 { return row.mark.id }; top += row.height+16 }
    return nil
   }
-  return marks.reversed().first { $0.tool == "number.circle" && hypot($0.start.x*im.size.width-p.x,$0.start.y*im.size.height-p.y) <= 20 }?.id
+  return marks.reversed().first { $0.tool == "number.circle" && MarkGeometry(mark:$0,image:im.size).contains(p,tolerance:4) }?.id
  }
  @Published var text = "Add your note"
  @Published var color: Color = markRed { didSet { if color != oldValue { applyStyle { $0.tint = NSColor(color) } } } }
+ var styleColor: Color {
+  get { activeMark.map { Color(nsColor:$0.tint) } ?? color }
+  set {
+   if color == newValue { applyStyle { $0.tint = NSColor(newValue) } }
+   else { color = newValue }
+  }
+ }
+ var styleWidth: Double {
+  get { activeMark.map { Double($0.width) } ?? lineWidth }
+  set {
+   if lineWidth == newValue { applyStyle { $0.width = newValue } }
+   else { lineWidth = newValue }
+  }
+ }
  @Published var shortcuts = CaptureShortcut.defaults
  @Published var recording: String? { didSet { if recording != nil { globalShortcuts.clear() } else { _ = globalShortcuts.register(shortcuts) } } }
  @Published var shortcutMessage = "Click a shortcut, then press a new combination. Escape cancels."
@@ -402,7 +432,7 @@ final class GlobalShortcuts {
    if flags.isEmpty, self.section == "Workspace", self.image != nil, let window = NSApp.keyWindow, window === self.editorWindow || window === self.markup, !(window.firstResponder is NSTextView) {
     if event.keyCode == 51 || event.keyCode == 117 { if self.selectedMark != nil { self.deleteMark(); return nil } }
     else if event.keyCode == 53 { if self.selectedMark != nil { self.selectedMark = nil; return nil } }
-    else if let key = event.charactersIgnoringModifiers?.lowercased(), let tool = tools.first(where:{$0.key == key}) { self.tool = tool.icon; return nil }
+    else if let key = event.charactersIgnoringModifiers?.lowercased(), let tool = tools.first(where:{$0.key == key}) { self.chooseTool(tool.icon); return nil }
     // In quick markup, Escape (with nothing selected) finishes and Return copies and finishes.
     if window === self.markup {
      if event.keyCode == 53 { self.finishMarkup(); return nil }
@@ -438,8 +468,8 @@ final class GlobalShortcuts {
  }
  // While you type in a field (search, a capture name, a note), Command-V pastes text there instead of adding an image.
  func paste() { if let field = NSApp.keyWindow?.firstResponder as? NSTextView { field.paste(nil); return }; guard let im = NSImage(pasteboard: .general) else { status = "No image on the clipboard"; return }; add(im, name: "Clipboard image") }
- func undo() { if let previous = undoStates.popLast() { redoMarks.append(marks); marks = previous; selectedMark = nil; lastStyleEdit = nil } }
- func redo() { if let next = redoMarks.popLast() { undoStates.append(marks); marks = next; selectedMark = nil } }
+ func undo() { finishNote(); if let previous = undoStates.popLast() { redoMarks.append(marks); marks = previous; selectedMark = nil; lastStyleEdit = nil } }
+ func redo() { finishNote(); if let next = redoMarks.popLast() { undoStates.append(marks); marks = next; selectedMark = nil } }
  var savedURL: URL? { shots.first(where: {$0.id == selected})?.savedURL }
  func revealSavedImage() { if let url = savedURL { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
  var image: NSImage? { shots.first(where: {$0.id == selected})?.image }
@@ -546,7 +576,7 @@ final class GlobalShortcuts {
  func flattened() -> NSImage? { finishNote(); return output() }
  func output(extra: Mark? = nil) -> NSImage? {
  guard let im = image else { return nil }
- return render(im, marks: marks.filter { $0.id != extra?.id } + (extra.map { [$0] } ?? []), cache:resources(im))
+ return render(im, marks: extra.map { marks.replacingMark(with:$0) } ?? marks, cache:resources(im))
  }
  func renderCapture(_ shot: Shot) -> NSImage? {
   let open = shot.id == selected
@@ -652,41 +682,25 @@ final class GlobalShortcuts {
  let shade = marks.last(where:{ $0.tool == "flashlight.on.fill" }).map { Studio.shade($0.width) } ?? 0
  dim(NSRect(x:0,y:lift,width:size.width,height:size.height),except:spots,alpha:shade)
  for m in marks {
- let a = place(m.start), b = place(m.end), r = area(m)
- m.tint.setStroke(); m.tint.setFill()
- let path = NSBezierPath(); path.lineWidth = m.width; path.lineCapStyle = .round; path.lineJoinStyle = .round
+ let a = place(m.start), r = area(m)
+ m.tint.setFill()
+ if let stroke = MarkGeometry(mark:m,image:size).stroke, let cg = NSGraphicsContext.current?.cgContext {
+  cg.saveGState()
+  cg.translateBy(x:0,y:canvas.height); cg.scaleBy(x:1,y:-1)
+  m.tint.setStroke()
+  cg.setLineWidth(m.width); cg.setLineCap(.round); cg.setLineJoin(.round)
+  cg.addPath(stroke); cg.strokePath(); cg.restoreGState()
+  continue
+ }
  switch m.tool {
- case "pencil":
- // Freehand strokes are drawn as a curve through the midpoints of the sampled points, so they come out round instead of as visible straight segments.
- let pts = m.points.map { CGPoint(x:$0.x*size.width,y:lift+(1-$0.y)*size.height) }
- if let first = pts.first {
- path.move(to:first)
- if pts.count < 3 { pts.dropFirst().forEach { path.line(to:$0) } } else {
- var from = first
- for i in 1..<pts.count-1 {
- let control = pts[i], mid = CGPoint(x:(pts[i].x+pts[i+1].x)/2,y:(pts[i].y+pts[i+1].y)/2)
- path.curve(to:mid,controlPoint1:CGPoint(x:from.x+(control.x-from.x)*2/3,y:from.y+(control.y-from.y)*2/3),controlPoint2:CGPoint(x:mid.x+(control.x-mid.x)*2/3,y:mid.y+(control.y-mid.y)*2/3))
- from = mid
- }
- path.line(to:pts[pts.count-1])
- }
- // A single click leaves a dot.
- if pts.count == 1 || pts.allSatisfy({ $0 == first }) { path.line(to:first) }
- path.stroke()
- }
- case "rectangle": path.appendRect(r); path.stroke()
- case "circle": path.appendOval(in:r); path.stroke()
  case "rectangle.fill": r.fill()
  case "highlighter": m.tint.withAlphaComponent(0.28).setFill(); r.fill()
  case "textformat": (m.text as NSString).draw(at:CGPoint(x:a.x,y:a.y-28),withAttributes:[.font:Studio.textFont(m),.foregroundColor:m.tint])
- case "number.circle": badge(m,center:a,diameter:32)
+ case "number.circle": badge(m,center:a,diameter:m.badgeDiameter)
  case "drop.halffull": NSColor.black.setFill(); r.fill()
  // Blur and Pixelate redraw from the undimmed capture, so the part of them outside a spotlight is dimmed again.
  case "aqi.medium", "squareshape.split.3x3": obscure(m,in:r,lift:lift,density:density,source:pixels,cache:cache); dim(r,except:spots,alpha:shade)
- case "flashlight.on.fill": break
- default:
- path.move(to:a);path.line(to:b)
- if m.tool != "line.diagonal" { let angle = atan2(b.y-a.y,b.x-a.x); let l = max(14,m.width*4); path.move(to:CGPoint(x:b.x-l*cos(angle-0.5),y:b.y-l*sin(angle-0.5)));path.line(to:b);path.line(to:CGPoint(x:b.x-l*cos(angle+0.5),y:b.y-l*sin(angle+0.5))) };path.stroke()
+ default: break
  }
  }
  NSGraphicsContext.current?.cgContext.restoreGState()
@@ -921,7 +935,7 @@ let swatches: [(String, Color)] = [
  ("Black", Color(red:0.11,green:0.11,blue:0.118)), ("White", Color.white)
 ]
 let tools: [(icon: String, title: String, key: String, hint: String)] = [
- ("cursorarrow","Select","v","Click a mark to select it, drag to move it"),
+ ("cursorarrow","Select","v","Click to select, drag to move, or drag a handle to resize. Delete removes the mark"),
  ("arrow.up.right","Arrow","a","Drag from the tail to the point"),
  ("rectangle","Rectangle","r","Drag to outline an area"),
  ("circle","Ellipse","o","Drag to circle an area"),
@@ -931,7 +945,7 @@ let tools: [(icon: String, title: String, key: String, hint: String)] = [
  ("flashlight.on.fill","Spotlight","s","Drag around what matters to dim everything else. Line width sets how dark"),
  ("number.circle","Counter","n","Click to place the next number and type its note. Drag a number to move it; click it or its note to edit or delete it"),
  ("pencil","Draw","d","Drag to draw freehand"),
- ("textformat","Text","t","Click where the text should start, then type. Click text with Select to change it"),
+ ("textformat","Text","t","Click to add text. With Select, click the selected text again to edit it"),
  ("aqi.medium","Blur","b","Drag to blur an area. Line width sets the strength"),
  ("squareshape.split.3x3","Pixelate","p","Drag to pixelate an area. Line width sets the block size"),
  ("drop.halffull","Redact","x","Drag to black out an area for good")
@@ -968,13 +982,37 @@ struct SwatchGrid: View {
  var body: some View {
   LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:4),count:5),spacing:6) {
    ForEach(swatches.indices,id:\.self) { i in
-    let on = s.color == swatches[i].1
-    Button { s.color = swatches[i].1 } label: {
+    let color = swatches[i].1
+    let on = s.activeMark.map { NSColor(color).usingColorSpace(.extendedSRGB) == $0.tint.usingColorSpace(.extendedSRGB) } ?? (s.color == color)
+    Button { s.styleColor = color } label: {
      Circle().fill(swatches[i].1).frame(width:20,height:20).overlay(Circle().strokeBorder(Color.primary.opacity(0.3),lineWidth:0.5))
       .padding(4).overlay(Circle().strokeBorder(Color.primary.opacity(on ? 0.8 : 0),lineWidth:2)).contentShape(Circle())
     }.buttonStyle(.plain).help(swatches[i].0).accessibilityLabel(swatches[i].0).accessibilityAddTraits(on ? .isSelected : [])
    }
-   if custom { ColorPicker("Custom Color",selection:$s.color,supportsOpacity:false).labelsHidden().help("Custom Color") }
+   if custom { ColorPicker("Custom Color",selection:$s.styleColor,supportsOpacity:false).labelsHidden().help("Custom Color") }
+  }
+ }
+}
+
+struct MarkActions: View {
+ @ObservedObject var s: Studio
+ var dismiss: () -> Void = {}
+ var body: some View {
+  if let mark = s.activeMark {
+   if mark.editsInline {
+    Button {
+     dismiss()
+     s.beginNote(mark)
+    } label: {
+     Label(mark.tool == "textformat" ? "Edit Text" : "Edit Note",systemImage:"square.and.pencil").frame(maxWidth:.infinity)
+    }
+   }
+   Button(role:.destructive) {
+    s.deleteMark()
+    dismiss()
+   } label: {
+    Label("Delete Mark",systemImage:"trash").frame(maxWidth:.infinity)
+   }.help("Delete the selected mark (⌫)")
   }
  }
 }
@@ -1066,6 +1104,7 @@ struct ContentView: View {
    if s.image != nil { MarkupCanvas(s:s).padding(.horizontal,36).padding(.top,32).padding(.bottom,84) } else { emptyStage }
   }
   .overlay(alignment:.bottom) { if s.image != nil { ToolDock(s:s).padding(.bottom,18) } }
+  .counterNoteEditor(s,bottomInset:64)
   .clipped()
   .onDrop(of:[.fileURL],isTargeted:nil){providers in guard let p=providers.first else{return false};_ = p.loadObject(ofClass:URL.self){url,_ in if let url {Task{@MainActor in s.load(url)}}};return true}
  }
@@ -1098,14 +1137,14 @@ struct ContentView: View {
     group("Color") { SwatchGrid(s:s) }
     group("Line Width") {
      HStack(spacing:8) {
-      Slider(value:Binding(get:{ s.lineWidth },set:{ s.lineWidth = $0.rounded() }),in:2...18).controlSize(.small).accessibilityLabel("Line Width")
-      Text("\(Int(s.lineWidth)) pt").font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).frame(width:32,alignment:.trailing)
+      Slider(value:Binding(get:{ s.styleWidth },set:{ s.styleWidth = $0.rounded() }),in:2...18).controlSize(.small).accessibilityLabel("Line Width")
+      Text("\(Int(s.styleWidth)) pt").font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).frame(width:32,alignment:.trailing)
      }
     }
     Divider()
     group("Selection") {
-     Button(role:.destructive) { s.deleteMark() } label: { Label("Delete Mark",systemImage:"trash").frame(maxWidth:.infinity) }.disabled(s.selectedMark == nil).help("Delete the selected mark (⌫)")
-     Text(s.tool == "drop.halffull" ? "Redaction is burned into the copied and saved image. It cannot be recovered from the file." : ["aqi.medium","squareshape.split.3x3"].contains(s.tool) ? "Line width sets the strength. For passwords or personal details, Redact is the only option that cannot be undone by sharpening." : s.tool == "flashlight.on.fill" ? "Line width sets how dark the rest of the capture gets. Drag again to light up more areas; other marks stay at full brightness." : s.selectedMark == nil ? "To change a mark, choose Select and click it." : "Drag the mark to move it. Color and width changes apply right away.")
+     MarkActions(s:s)
+     Text(s.tool == "cursorarrow" && s.activeMark != nil ? "Drag the mark to move it. Drag a handle to resize." : s.tool == "drop.halffull" ? "Redaction is burned into the copied and saved image. It cannot be recovered from the file." : ["aqi.medium","squareshape.split.3x3"].contains(s.tool) ? "Line width sets the strength. For passwords or personal details, Redact is the only option that cannot be undone by sharpening." : s.tool == "flashlight.on.fill" ? "Line width sets how dark the rest of the capture gets. Drag again to light up more areas; other marks stay at full brightness." : "Choose Select (V) to move or resize a mark.")
       .font(.system(size:11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
     }
     Divider()
@@ -1215,7 +1254,7 @@ struct ContentView: View {
   let changed = source !== image || self.marks != marks
   if !changed && self.live == live { return (size,frame) }
   let cache = studio.resources(image)
-  let effective = live.map { draft in marks.filter { $0.id != draft.id } + [draft] } ?? marks
+  let effective = live.map { draft in marks.replacingMark(with:draft) } ?? marks
   let base = studio.cachedLayout(image.size,marks:marks).canvas
   let canvas = live == nil ? base : studio.cachedLayout(image.size,marks:effective).canvas
   if changed {
@@ -1280,25 +1319,255 @@ struct ContentView: View {
   return Tile(id:id,rect:rect,image:image)
  }
  private func bounds(_ mark: Mark, image: CGRect) -> CGRect {
-  let points = ([mark.start,mark.end] + mark.points).map { CGPoint(x:$0.x*image.width,y:image.minY+(1-$0.y)*image.height) }
-  let x = points.map(\.x), y = points.map(\.y)
-  let text = mark.tool == "textformat" ? (mark.text as NSString).size(withAttributes:[.font:Studio.textFont(mark)]) : .zero
-  let margin = max(40,mark.width*5,text.width+20,text.height+32)
-  return CGRect(x:x.min()!-margin,y:y.min()!-margin,width:x.max()!-x.min()!+2*margin,height:y.max()!-y.min()!+2*margin)
+  let rect = MarkGeometry(mark:mark,image:image.size).bounds.insetBy(dx:-4,dy:-4)
+  return CGRect(x:rect.minX,y:image.maxY-rect.maxY,width:rect.width,height:rect.height)
  }
 }
+private struct DeleteInlineMark: View {
+ let s: Studio
+ let title: String
+ var body: some View {
+  Button { s.deleteEditingNote() } label: {
+   Image(systemName:"trash").font(.system(size:12,weight:.medium)).foregroundStyle(Color.red).frame(width:30,height:30)
+    .background(fieldBackground,in:RoundedRectangle(cornerRadius:8,style:.continuous))
+    .overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(hairline,lineWidth:0.5)).contentShape(Rectangle())
+  }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+ }
+}
+
+private struct CounterNoteAnchor: PreferenceKey {
+ struct Position {
+  let bounds: Anchor<CGRect>
+  let offset: CGPoint
+ }
+ typealias Value = Position?
+ static let defaultValue: Value = nil
+ static func reduce(value: inout Value, nextValue: () -> Value) { value = nextValue() ?? value }
+}
+
+// Place the growing field within the workspace, even when the capture itself is small.
+private struct CounterNotePlacement: Layout {
+ let origin: CGPoint
+ let bottomInset: CGFloat
+ func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+  proposal.replacingUnspecifiedDimensions()
+ }
+ func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+  guard let field = subviews.first else { return }
+  let size = field.sizeThatFits(.unspecified)
+  let x = min(max(bounds.minX+12,origin.x),max(bounds.minX+12,bounds.maxX-12-size.width))
+  let y = min(max(bounds.minY+12,origin.y),max(bounds.minY+12,bounds.maxY-bottomInset-size.height))
+  field.place(at:CGPoint(x:x,y:y),anchor:.topLeading,proposal:ProposedViewSize(size))
+ }
+}
+
+private struct CounterNoteTextView: NSViewRepresentable {
+ @Binding var text: String
+ let submit: () -> Void
+ let cancel: () -> Void
+ static let font = NSFont.systemFont(ofSize:13)
+
+ final class Coordinator: NSObject, NSTextViewDelegate {
+  var editor: CounterNoteTextView
+  init(_ editor: CounterNoteTextView) { self.editor = editor }
+  func textDidChange(_ notification: Notification) {
+   if let field = notification.object as? NSTextView { editor.text = field.string }
+  }
+  func textView(_ textView: NSTextView, doCommandBy command: Selector) -> Bool {
+   guard !textView.hasMarkedText() else { return false }
+   switch command {
+   case #selector(NSResponder.insertNewline(_:)): editor.submit(); return true
+   case #selector(NSResponder.cancelOperation(_:)): editor.cancel(); return true
+   default: return false
+   }
+  }
+ }
+
+ func makeCoordinator() -> Coordinator { Coordinator(self) }
+ func makeNSView(context: Context) -> NSScrollView {
+  let scroll = NSTextView.scrollableTextView()
+  scroll.drawsBackground = false
+  scroll.autohidesScrollers = true
+  let field = scroll.documentView as! NSTextView
+  field.drawsBackground = false
+  field.isRichText = false
+  field.font = Self.font
+  field.textContainerInset = .zero
+  field.delegate = context.coordinator
+  field.setAccessibilityLabel("Note")
+  DispatchQueue.main.async { field.window?.makeFirstResponder(field) }
+  return scroll
+ }
+ func updateNSView(_ scroll: NSScrollView, context: Context) {
+  context.coordinator.editor = self
+  if let field = scroll.documentView as? NSTextView, field.string != text { field.string = text }
+ }
+}
+
+private struct CounterNoteField: View {
+ @ObservedObject var s: Studio
+ let width: CGFloat
+ let maxHeight: CGFloat
+
+ private var height: CGFloat {
+  // Match the editor's width after its padding and the text container's line fragment padding.
+  let size = CGSize(width:max(1,width-18),height:.greatestFiniteMagnitude)
+  let text = (s.noteDraft + " ") as NSString
+  let bounds = text.boundingRect(with:size,options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:CounterNoteTextView.font])
+  return min(maxHeight,max(30,ceil(bounds.height)+14))
+ }
+
+ var body: some View {
+  HStack(alignment:.top,spacing:6) {
+   CounterNoteTextView(text:$s.noteDraft,submit:{ s.finishNote() },cancel:{ s.finishNote(save:false) })
+    .padding(4).frame(width:width,height:height)
+    .background(fieldBackground,in:RoundedRectangle(cornerRadius:8,style:.continuous))
+    .overlay(alignment:.topLeading) {
+     if s.noteDraft.isEmpty {
+      Text("Note").font(Font(CounterNoteTextView.font)).foregroundStyle(.secondary)
+       .padding(.leading,9).padding(.top,7).allowsHitTesting(false).accessibilityHidden(true)
+     }
+    }.overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(Color.accentColor.opacity(0.7),lineWidth:2.5))
+   DeleteInlineMark(s:s,title:"Delete this number and its note")
+  }.shadow(color:.black.opacity(0.2),radius:8,y:3)
+ }
+}
+
+private extension View {
+ func counterNoteEditor(_ studio: Studio, bottomInset: CGFloat) -> some View {
+  overlayPreferenceValue(CounterNoteAnchor.self) { anchor in
+   if let anchor, let id = studio.editingNote {
+    GeometryReader { g in
+     let rect = g[anchor.bounds]
+     let origin = CGPoint(x:rect.minX+anchor.offset.x,y:rect.minY+anchor.offset.y)
+     let width = min(384,max(1,g.size.width-60))
+     let maxHeight = min(288,max(30,g.size.height-bottomInset-12))
+     CounterNotePlacement(origin:origin,bottomInset:bottomInset) {
+      CounterNoteField(s:studio,width:width,maxHeight:maxHeight).id(id)
+     }
+    }
+   }
+  }
+ }
+}
+
 // The capture with its marks, and everything that draws, selects, moves and types on it. Used by the workspace stage and by quick markup.
 struct MarkupCanvas: View {
  @ObservedObject var s: Studio
- @State private var dragStart: CGPoint?
- @State private var drawing: [CGPoint] = []
+ private enum Interaction {
+  case draw, edit(Mark, MarkGeometry.Handle?, editOnClick: Bool = false), note(Mark), background
+ }
+ @State private var interaction: Interaction?
  @State private var raster = CanvasRaster()
  @State private var draft: Mark?
- @State private var moveOriginal: Mark?
- @State private var pressedNote: UUID?
  @FocusState private var noteFocused: Bool
- func editsInline(_ mark: Mark) -> Bool { mark.tool == "number.circle" || mark.tool == "textformat" }
- func beginNote(_ mark: Mark) { s.selectedMark = mark.id; s.editingNote = mark.id; s.noteDraft = mark.tool == "textformat" ? mark.text : mark.note; DispatchQueue.main.async { noteFocused = true } }
+
+ private func handlePoints(_ geometry: MarkGeometry, scale: CGSize) -> [(MarkGeometry.Handle, CGPoint)] {
+  geometry.handles.map { handle, point in
+   let inset: CGFloat = 5
+   let offset: CGSize
+   switch handle {
+   case let .corner(left,top): offset = CGSize(width:left ? -3 : 3,height:top ? -3 : 3)
+   case .size: offset = CGSize(width:4,height:geometry.mark.tool == "textformat" ? -4 : 4)
+   default: offset = .zero
+   }
+   return (handle,CGPoint(x:max(inset,min(geometry.image.width*scale.width-inset,point.x*scale.width+offset.width)),
+                          y:max(inset,min(geometry.image.height*scale.height-inset,point.y*scale.height+offset.height))))
+  }
+ }
+
+ private func selection(_ mark: Mark, image: CGSize, scale: CGSize) -> some View {
+  let geometry = MarkGeometry(mark:mark,image:image)
+  let rect = geometry.bounds.applying(CGAffineTransform(scaleX:scale.width,y:scale.height)).insetBy(dx:-3,dy:-3)
+  return ZStack(alignment:.topLeading) {
+   Path { $0.addRect(rect) }.stroke(.black.opacity(0.65),lineWidth:3)
+   Path { $0.addRect(rect) }.stroke(Color.accentColor,lineWidth:1.5)
+   if s.tool == "cursorarrow" {
+    ForEach(handlePoints(geometry,scale:scale),id:\.0) { _, point in
+     RoundedRectangle(cornerRadius:2).fill(.white).frame(width:9,height:9)
+      .overlay(RoundedRectangle(cornerRadius:2).strokeBorder(Color.accentColor,lineWidth:1.5))
+      .shadow(color:.black.opacity(0.6),radius:1).position(point)
+    }
+   }
+  }.allowsHitTesting(false).accessibilityHidden(true)
+ }
+
+ private func begin(at viewPoint: CGPoint, image: CGSize, scale: CGSize) -> Interaction {
+  s.finishNote()
+  let point = CGPoint(x:viewPoint.x/scale.width,y:viewPoint.y/scale.height)
+  if s.tool == "cursorarrow", let mark = s.activeMark {
+   let geometry = MarkGeometry(mark:mark,image:image)
+   let handles = handlePoints(geometry,scale:scale)
+   let nearest = handles.min { hypot($0.1.x-viewPoint.x,$0.1.y-viewPoint.y) < hypot($1.1.x-viewPoint.x,$1.1.y-viewPoint.y) }
+   if let (handle, center) = nearest, hypot(center.x-viewPoint.x,center.y-viewPoint.y) <= 7 { return .edit(mark,handle) }
+  }
+  if point.x > image.width, let id = s.numberedNote(at:point), let mark = s.marks.first(where: { $0.id == id }) { return .note(mark) }
+  guard CGRect(origin:.zero,size:image).contains(point) else {
+   if s.tool == "cursorarrow" { s.selectedMark = nil }
+   return .background
+  }
+  if s.tool == "cursorarrow" {
+   let mark = s.marks.mark(at:point,in:image,tolerance:5/min(scale.width,scale.height))
+   let alreadySelected = mark?.id == s.selectedMark
+   s.selectedMark = mark?.id
+   if let mark { return .edit(mark,nil,editOnClick:alreadySelected) }
+   return .background
+  }
+  if s.tool == "number.circle", let id = s.numberedNote(at:point), let mark = s.marks.first(where: { $0.id == id }) {
+   s.selectedMark = id
+   return .edit(mark,nil,editOnClick:true)
+  }
+  let anchor = unitPoint(viewPoint,image:image,scale:scale)
+  let text = s.tool == "number.circle" ? String(s.marks.filter { $0.tool == "number.circle" }.count+1) : ""
+  draft = Mark(tool:s.tool,start:anchor,end:anchor,text:text,points:s.tool == "pencil" ? [anchor] : [],tint:NSColor(s.color),width:s.lineWidth)
+  return .draw
+ }
+
+ private func unitPoint(_ point: CGPoint, image: CGSize, scale: CGSize) -> CGPoint {
+  CGPoint(x:min(1,max(0,point.x/(image.width*scale.width))),y:min(1,max(0,point.y/(image.height*scale.height))))
+ }
+
+ private func update(_ gesture: DragGesture.Value, interaction: Interaction, image: CGSize, scale: CGSize) {
+  switch interaction {
+  case let .edit(mark,handle,_):
+   let geometry = MarkGeometry(mark:mark,image:image)
+   if let handle {
+    draft = geometry.resized(handle,by:CGSize(width:gesture.translation.width/scale.width,height:gesture.translation.height/scale.height))
+   } else {
+    let a = unitPoint(gesture.startLocation,image:image,scale:scale)
+    let b = unitPoint(gesture.location,image:image,scale:scale)
+    draft = geometry.moved(by:CGSize(width:(b.x-a.x)*image.width,height:(b.y-a.y)*image.height))
+   }
+  case .draw:
+   guard var mark = draft else { return }
+   let point = unitPoint(gesture.location,image:image,scale:scale)
+   mark.end = point
+   if mark.tool == "pencil", mark.points.last != point { mark.points.append(point) }
+   draft = mark
+  case .note, .background: break
+  }
+ }
+
+ private func end(_ gesture: DragGesture.Value, image: CGSize, scale: CGSize) {
+  defer { draft = nil; interaction = nil }
+  guard let interaction else { return }
+  NSApp.keyWindow?.makeFirstResponder(nil)
+  update(gesture,interaction:interaction,image:image,scale:scale)
+  switch interaction {
+  case let .note(mark): s.beginNote(mark)
+  case let .edit(original,_,editOnClick):
+   if hypot(gesture.translation.width,gesture.translation.height) >= 3 {
+    if let draft, draft != original, s.activeMark == original { s.commit(s.marks.replacingMark(with:draft)) }
+   } else if editOnClick { s.beginNote(original) }
+  case .draw:
+   guard let draft else { return }
+   // A click with Spotlight would dim the whole capture without lighting an area.
+   if draft.tool == "flashlight.on.fill", abs(draft.end.x-draft.start.x)*image.width*scale.width < 4 || abs(draft.end.y-draft.start.y)*image.height*scale.height < 4 { return }
+   s.commit(s.marks + [draft]); s.selectedMark = draft.id
+   s.beginNote(draft)
+  case .background: break
+  }
+ }
  var body: some View {
   if let image=s.image {
     let live = draft ?? s.noteBeingEdited
@@ -1315,60 +1584,45 @@ struct MarkupCanvas: View {
        .offset(x:tile.rect.minX*x,y:(pixelHeight-tile.rect.maxY)*y)
      }
     }.frame(width:g.size.width,height:g.size.height,alignment:.topLeading).compositingGroup()
-    .overlay(alignment:.topLeading) { if s.editingNote == nil, draft == nil, let mark = s.marks.first(where: {$0.id == s.selectedMark}), mark.tool != "number.circle" { Circle().fill(Color.white).frame(width:11,height:11).overlay(Circle().strokeBorder(Color.accentColor,lineWidth:2.5)).shadow(color:.black.opacity(0.3),radius:2,y:1).position(x:mark.start.x*iw,y:mark.start.y*ih) } }
-    .overlay(alignment:.topLeading) { if let mark = (draft?.id == s.selectedMark ? draft : nil) ?? s.marks.first(where: {$0.id == s.selectedMark}), mark.tool == "number.circle" { let d = 32*iw/image.size.width+8; Circle().stroke(Color.accentColor,lineWidth:2).frame(width:d,height:d).position(x:mark.start.x*iw,y:mark.start.y*ih) } }
-    .overlay(alignment:.topLeading) { if let mark = s.marks.first(where: {$0.id == s.editingNote}) {
-     let scale = iw/image.size.width, isText = mark.tool == "textformat"
+    .overlay(alignment:.topLeading) {
+     if s.editingNote == nil, let mark = s.activeMark, draft == nil || draft?.id == mark.id {
+      selection(draft ?? mark,image:image.size,scale:CGSize(width:iw/image.size.width,height:ih/image.size.height))
+     }
+    }
+    .anchorPreference(key:CounterNoteAnchor.self,value:.bounds) { bounds in
+     guard let mark = s.activeMark, mark.id == s.editingNote, mark.tool == "number.circle" else { return nil }
+     let radius = mark.badgeDiameter/2*iw/image.size.width
+     let offset = CGPoint(x:mark.start.x*iw+radius+10,y:mark.start.y*ih-15)
+     return CounterNoteAnchor.Position(bounds:bounds,offset:offset)
+    }
+    .overlay(alignment:.topLeading) { if let mark = s.activeMark, mark.id == s.editingNote, mark.tool == "textformat" {
+     let scale = iw/image.size.width
      // A text field with the system's focus ring look, and the way to remove the mark right beside it.
      HStack(spacing:6) {
-      TextField(isText ? "Text" : "Note",text:$s.noteDraft).textFieldStyle(.plain).font(.system(size:13)).focused($noteFocused)
+      TextField("Text",text:$s.noteDraft).textFieldStyle(.plain).font(.system(size:13)).focused($noteFocused)
        .onSubmit { s.finishNote() }.onExitCommand { s.finishNote(save:false) }
        .padding(.horizontal,9).frame(width:230,height:30).background(fieldBackground,in:RoundedRectangle(cornerRadius:8,style:.continuous))
        .overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(Color.accentColor.opacity(0.7),lineWidth:2.5))
-      Button { s.deleteEditingNote() } label: {
-       Image(systemName:"trash").font(.system(size:12,weight:.medium)).foregroundStyle(Color.red).frame(width:30,height:30)
-        .background(fieldBackground,in:RoundedRectangle(cornerRadius:8,style:.continuous)).overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(hairline,lineWidth:0.5)).contentShape(Rectangle())
-      }.buttonStyle(.plain).help(isText ? "Delete this text" : "Delete this number and its note").accessibilityLabel(isText ? "Delete this text" : "Delete this number and its note")
+      DeleteInlineMark(s:s,title:"Delete this text")
      }.shadow(color:.black.opacity(0.2),radius:8,y:3)
-      .offset(x:min(isText ? mark.start.x*iw : mark.start.x*iw+16*scale+10,max(0,g.size.width-266)),y:isText ? mark.start.y*ih+30*scale+6 : mark.start.y*ih-15)
+      .offset(x:min(mark.start.x*iw,max(0,g.size.width-266)),y:mark.start.y*ih+30*scale+6)
     } }
     .contentShape(Rectangle())
-    .gesture(DragGesture(minimumDistance:0).onChanged { v in
-     if s.editingNote != nil { s.finishNote() }
-     if pressedNote != nil { return }
-     // A press on a note in the column (any tool), or on a number with the Counter tool, selects that note instead of drawing.
-     let inColumn = v.startLocation.x > iw
-     if draft == nil, moveOriginal == nil, let hit = s.numberedNote(at:CGPoint(x:v.startLocation.x/g.size.width*canvas.width,y:v.startLocation.y/g.size.height*canvas.height)) {
-      // A note in the column opens for editing. A number on the capture can be dragged with Select or Counter; a click without a drag still opens its note.
-      if inColumn { pressedNote = hit; return }
-      if ["cursorarrow","number.circle"].contains(s.tool), let m = s.marks.first(where:{$0.id == hit}) { s.selectedMark = hit; moveOriginal = m }
-     }
-     guard !inColumn, v.startLocation.y <= ih else { return }
-     let a = CGPoint(x:min(1,max(0,v.startLocation.x/iw)),y:min(1,max(0,v.startLocation.y/ih)))
-     let b = CGPoint(x:min(1,max(0,v.location.x/iw)),y:min(1,max(0,v.location.y/ih)))
-     if s.tool == "cursorarrow" || moveOriginal != nil {
-      if moveOriginal == nil { if let m = s.marks.reversed().first(where: { m in var r = CGRect(x:min(m.start.x,m.end.x),y:min(m.start.y,m.end.y),width:abs(m.start.x-m.end.x),height:abs(m.start.y-m.end.y)); if m.tool == "textformat" { let t = (m.text as NSString).size(withAttributes:[.font:Studio.textFont(m)]); r = CGRect(x:m.start.x,y:m.start.y+(28-t.height)/image.size.height,width:t.width/image.size.width,height:t.height/image.size.height) }; return r.insetBy(dx:-0.025,dy:-0.025).contains(a) }) { s.selectedMark = m.id; moveOriginal = m } else { s.selectedMark = nil } }
-      if var m = moveOriginal { let dx = b.x-a.x, dy = b.y-a.y; m.start.x += dx; m.start.y += dy; m.end.x += dx; m.end.y += dy; m.points = m.points.map { CGPoint(x:$0.x+dx,y:$0.y+dy) }; draft = m }
-     } else {
-      if s.tool == "pencil" { if drawing.isEmpty { drawing.append(a) }; drawing.append(b) }
-      draft = Mark(tool:s.tool,start:a,end:b,text:s.tool == "number.circle" ? String(s.marks.filter {$0.tool == "number.circle"}.count+1) : "",points:drawing,tint:NSColor(s.color),width:s.lineWidth)
-     }
-    }.onEnded { v in
-     // Clicking the canvas takes the keyboard back from a text field or the sidebar, so tool keys and Delete work.
-     if !noteFocused { NSApp.keyWindow?.makeFirstResponder(nil) }
-     if let id = pressedNote { pressedNote = nil; draft = nil; drawing = []; moveOriginal = nil; if let m = s.marks.first(where:{$0.id == id}) { beginNote(m) }; return }
-     if let d = draft { if let original = moveOriginal {
-      // A click without a drag on a number reopens its note; a real drag moves the mark.
-      if abs(v.translation.width)+abs(v.translation.height) > 3 { var next = s.marks; if let i = next.firstIndex(where: {$0.id == original.id}) { next[i] = d }; s.commit(next) }
-      else if editsInline(original) { beginNote(original) }
-     }
-     // A click with Spotlight would dim the whole capture with nothing lit, so it only counts once it is dragged open.
-     else if d.tool == "flashlight.on.fill", abs(d.end.x-d.start.x)*iw < 4 || abs(d.end.y-d.start.y)*ih < 4 {}
-     else { s.commit(s.marks + [d]); s.selectedMark = d.id; if editsInline(d) { beginNote(d) } } }
-     draft = nil; drawing = []; moveOriginal = nil
+    .gesture(DragGesture(minimumDistance:0).onChanged { gesture in
+     let scale = CGSize(width:iw/image.size.width,height:ih/image.size.height)
+     let action = interaction ?? begin(at:gesture.startLocation,image:image.size,scale:scale)
+     interaction = action
+     update(gesture,interaction:action,image:image.size,scale:scale)
+    }.onEnded { gesture in
+     end(gesture,image:image.size,scale:CGSize(width:iw/image.size.width,height:ih/image.size.height))
     })
    }.aspectRatio(canvas.width / max(1,canvas.height), contentMode: .fit).overlay(Rectangle().strokeBorder(Color.black.opacity(0.14),lineWidth:0.5)).shadow(color:.black.opacity(0.24),radius:14,y:5)
-   .onChange(of:s.editingNote) { if $0 == nil { noteFocused = false } }
+   .onChange(of:s.editingNote) { id in
+    if let id, s.activeMark?.tool == "textformat" { DispatchQueue.main.async { if s.editingNote == id { noteFocused = true } } }
+    else { noteFocused = false }
+   }
+   .onChange(of:s.selected) { _ in interaction = nil; draft = nil }
+   .onChange(of:s.tool) { _ in interaction = nil; draft = nil }
   }
  }
 }
@@ -1396,7 +1650,7 @@ struct ToolDock<Trailing: View>: View {
  @ViewBuilder var trailing: Trailing
  var body: some View {
   HStack(spacing:2) {
-   ForEach(tools,id:\.icon) { t in DockButton(icon:toolSymbol(t.icon),title:"\(t.title) (\(t.key.uppercased()))",on:s.tool == t.icon) { s.tool = t.icon } }
+   ForEach(tools,id:\.icon) { t in DockButton(icon:toolSymbol(t.icon),title:"\(t.title) (\(t.key.uppercased()))",on:s.tool == t.icon) { s.chooseTool(t.icon) } }
    DockDivider()
    DockButton(icon:"arrow.uturn.backward",title:"Undo (⌘Z)") { s.undo() }.disabled(s.undoStates.isEmpty)
    DockButton(icon:"arrow.uturn.forward",title:"Redo (⇧⌘Z)") { s.redo() }.disabled(s.redoMarks.isEmpty)
@@ -1437,6 +1691,7 @@ struct QuickMarkupView: View {
   }
   .padding(.horizontal,48).padding(.top,44).padding(.bottom,36)
   .frame(maxWidth:.infinity,maxHeight:.infinity)
+  .counterNoteEditor(s,bottomInset:84)
   .background(ZStack { BlurBackdrop(); Color.black.opacity(0.38) }.ignoresSafeArea())
   .preferredColorScheme(.dark)
   .background(Group {
@@ -1457,8 +1712,9 @@ struct QuickMarkupView: View {
  @ViewBuilder var trailing: some View {
   DockDivider()
   Button { styleOpen.toggle() } label: {
-   Circle().fill(s.color).frame(width:16,height:16).overlay(Circle().strokeBorder(Color.primary.opacity(0.3),lineWidth:0.5)).frame(width:32,height:30).contentShape(Rectangle())
-  }.buttonStyle(.plain).help("Color and Line Width").accessibilityLabel("Color and Line Width")
+   Circle().fill(s.styleColor).frame(width:16,height:16).overlay(Circle().strokeBorder(Color.primary.opacity(0.3),lineWidth:0.5)).frame(width:32,height:30).contentShape(Rectangle())
+  }.buttonStyle(.plain).help(s.activeMark == nil ? "Color and Line Width" : "Edit Selected Mark")
+   .accessibilityLabel(s.activeMark == nil ? "Color and Line Width" : "Edit Selected Mark")
    .popover(isPresented:$styleOpen,arrowEdge:.top) { stylePanel }
   DockDivider()
   DockButton(icon:"square.and.arrow.down",title:"Save… (⌘S)") { s.saveFromMarkup() }
@@ -1473,9 +1729,13 @@ struct QuickMarkupView: View {
    SwatchGrid(s:s,custom:false)
    HStack(spacing:8) {
     Text("Width")
-    Slider(value:Binding(get:{ s.lineWidth },set:{ s.lineWidth = $0.rounded() }),in:2...18).controlSize(.small)
-    Text("\(Int(s.lineWidth))").monospacedDigit().foregroundStyle(.secondary).frame(width:18,alignment:.trailing)
+    Slider(value:Binding(get:{ s.styleWidth },set:{ s.styleWidth = $0.rounded() }),in:2...18).controlSize(.small).accessibilityLabel("Line Width")
+    Text("\(Int(s.styleWidth))").monospacedDigit().foregroundStyle(.secondary).frame(width:18,alignment:.trailing)
    }.font(.system(size:12))
+   if s.activeMark != nil {
+    Divider()
+    MarkActions(s:s) { styleOpen = false }
+   }
   }.padding(14).frame(width:200).preferredColorScheme(.dark)
  }
 }
@@ -1535,7 +1795,7 @@ struct CapturePreview: View {
   return (ProcessInfo.processInfo.systemUptime-start)*1000/12
  }
  func timing(_ label: String, drafts: (Int) -> Mark?) {
-  let full = measure({ live in _ = studio.render(image,marks:live.map { draft in marks.filter { $0.id != draft.id } + [draft] } ?? marks) },drafts:drafts)
+  let full = measure({ live in _ = studio.render(image,marks:live.map { draft in marks.replacingMark(with:draft) } ?? marks) },drafts:drafts)
   let cached = measure({ _ = raster.update(studio,image:image,marks:marks,live:$0) },drafts:drafts)
   print(String(format:"%@: %.3f ms full, %.3f ms cached",label,full,cached))
  }
@@ -1580,6 +1840,48 @@ extension ContentView {
  s.commit([rect]); s.selectedMark = rect.id; s.lineWidth = 12; check(s.marks[0].width == 12)
  s.undo(); check(s.marks[0].width == 8); s.redo(); check(s.marks[0].width == 12)
  s.selectedMark = rect.id; s.deleteMark(); check(s.marks.isEmpty); s.undo(); check(s.marks.count == 1)
+ let editSize = CGSize(width:800,height:400)
+ let editBox = Mark(tool:"rectangle",start:CGPoint(x:0.25,y:0.25),end:CGPoint(x:0.75,y:0.75),width:8)
+ let editText = Mark(tool:"textformat",start:CGPoint(x:0.5,y:0.5),end:CGPoint(x:0.5,y:0.5),text:"")
+ s.commit([editBox]); s.selectedMark = editBox.id
+ s.chooseTool("textformat"); check(s.selectedMark == nil)
+ s.commit(s.marks + [editText]); s.beginNote(editText); s.noteDraft = "Keep this text"
+ s.chooseTool("cursorarrow")
+ check(s.editingNote == nil && s.marks[1].text == "Keep this text")
+ check(s.marks.mark(at:CGPoint(x:410,y:220),in:editSize,tolerance:4)?.id == editText.id)
+ let hit = s.marks.mark(at:CGPoint(x:200,y:200),in:editSize,tolerance:4)
+ check(hit?.id == editBox.id)
+ s.selectedMark = hit?.id
+ let resized = MarkGeometry(mark:editBox,image:editSize).resized(.corner(left:false,top:false),by:CGSize(width:100,height:50))
+ check(resized.start == editBox.start && resized.end == CGPoint(x:0.875,y:0.875))
+ check(s.styleWidth == 8)
+ s.commit(s.marks.replacingMark(with:resized))
+ let moved = MarkGeometry(mark:resized,image:editSize).moved(by:CGSize(width:-100,height:0))
+ check(moved.start == CGPoint(x:0.125,y:0.25) && moved.id == editBox.id)
+ s.commit(s.marks.replacingMark(with:moved))
+ check(s.marks.map(\.id) == [editBox.id,editText.id])
+ s.deleteMark(); check(s.marks.map(\.id) == [editText.id])
+ s.undo(); check(s.marks[0] == moved)
+ s.undo(); check(s.marks[0] == resized)
+ s.undo(); check(s.marks[0] == editBox)
+ s.redo(); check(s.marks[0] == resized)
+ let largerText = MarkGeometry(mark:s.marks[1],image:editSize).resized(.size,by:CGSize(width:80,height:0))
+ check(largerText.width > editText.width && largerText.text == "Keep this text")
+ let arrow = Mark(tool:"arrow.up.right",start:editBox.start,end:editBox.end)
+ let arrowGeometry = MarkGeometry(mark:arrow,image:editSize)
+ check(arrowGeometry.contains(CGPoint(x:400,y:200),tolerance:4) && !arrowGeometry.contains(CGPoint(x:220,y:280),tolerance:4))
+ let shorter = arrowGeometry.resized(.end,by:CGSize(width:-100,height:-50))
+ check(shorter.start == arrow.start && shorter.end == CGPoint(x:0.625,y:0.625))
+ let points = [editBox.start,CGPoint(x:0.75,y:0.5),CGPoint(x:0.5,y:0.75)]
+ let pencil = Mark(tool:"pencil",start:points[0],end:points[2],points:points)
+ let biggerPencil = MarkGeometry(mark:pencil,image:editSize).resized(.corner(left:false,top:false),by:CGSize(width:100,height:50))
+ check(biggerPencil.points == [points[0],CGPoint(x:0.875,y:0.5625),CGPoint(x:0.5625,y:0.875)])
+ let badge = Mark(tool:"number.circle",start:editBox.start,end:editBox.start)
+ let biggerBadge = MarkGeometry(mark:badge,image:editSize).resized(.size,by:CGSize(width:8,height:8))
+ check(biggerBadge.start == badge.start && biggerBadge.badgeDiameter == 48)
+ let legacyBadge = try? JSONDecoder().decode(HistoryMark.self,from:JSONEncoder().encode(HistoryMark(badge)))
+ let savedBadge = try? JSONDecoder().decode(HistoryMark.self,from:JSONEncoder().encode(HistoryMark(biggerBadge)))
+ check(legacyBadge?.mark?.badgeDiameter == 32 && savedBadge?.mark?.badgeDiameter == 48)
  let base = NSImage(size:NSSize(width:100,height:100)); base.lockFocus();NSColor.white.setFill();NSRect(x:0,y:0,width:100,height:100).fill();base.unlockFocus()
  let redacted = s.render(base,marks:[Mark(tool:"drop.halffull",start:CGPoint(x:0.2,y:0.2),end:CGPoint(x:0.8,y:0.8))])
  let bitmap = NSBitmapImageRep(data:redacted.tiffRepresentation!)!
@@ -1631,7 +1933,7 @@ extension ContentView {
  let (sample, mixed) = renderSample(width:1600,height:1000)
  let raster = CanvasRaster()
  func matchesFull(_ live: Mark?, marks: [Mark] = mixed) -> Bool {
-  let effective = live.map { draft in marks.filter { $0.id != draft.id } + [draft] } ?? marks
+  let effective = live.map { draft in marks.replacingMark(with:draft) } ?? marks
   let (size, tiles) = raster.update(s,image:sample,marks:marks,live:live)
   let full = s.render(sample,marks:effective)
   guard size == full.size, let reference = full.representations.first as? NSBitmapImageRep else { return false }
@@ -1652,6 +1954,12 @@ extension ContentView {
  }
  check(matchesFull(nil))
  check(matchesFull(Mark(tool:"rectangle",start:CGPoint(x:0.08,y:0.1),end:CGPoint(x:0.28,y:0.35))))
+ let under = Mark(tool:"rectangle.fill",start:CGPoint(x:0.1,y:0.1),end:CGPoint(x:0.6,y:0.6),tint:.red)
+ let over = Mark(tool:"textformat",start:CGPoint(x:0.3,y:0.4),end:CGPoint(x:0.3,y:0.4),text:"Keep me visible",tint:.blue)
+ let expanding = MarkGeometry(mark:under,image:sample.size).resized(.corner(left:false,top:false),by:CGSize(width:250,height:60))
+ check(matchesFull(expanding,marks:[under,over]))
+ let committedPNG = Studio.pngData(s.render(sample,marks:[expanding,over]))
+ check(committedPNG != Studio.pngData(s.render(sample,marks:[over,expanding])))
  var spotlight = mixed[0]; spotlight.start.x += 0.08; spotlight.width = 15
  check(matchesFull(spotlight))
  spotlight.end.y += 0.06; check(matchesFull(spotlight))
@@ -1820,6 +2128,7 @@ extension ContentView {
  guard failures == 0 else { DragExport.cleanUp(); fflush(stdout); exit(1) }
  print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, spotlight, counter notes, default capture flow, ordered PNG clipboard and byte-identical preview tiles, stored and in-memory previews")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
+ print("PASS: annotation hit testing, resizing, layer order, text editing, and counter size persistence")
  print("PASS: menu bar hiding order checks, older preferences, icon spacing choices, finder places and names")
  print("PASS: items left out for lack of room, items matched to windows, room needed, contents and size of the bar")
  print("PASS: drag export filename, file URL and PNG payloads, per-capture flattening, and stored captures flattened from disk")
