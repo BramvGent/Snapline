@@ -149,7 +149,7 @@ import ScreenCaptureKit
   }
   if !keyed, let window = windows.first { window.makeKeyAndOrderFront(nil); window.makeFirstResponder(window.contentView) }
   guard demo == nil else { return }
-  NSCursor.hide(); cursorHidden = true
+  setCursorHidden(true)
   // Switching away or plugging in a display ends the selection rather than leaving a frozen screen behind.
   for name in [NSApplication.didResignActiveNotification, NSApplication.didChangeScreenParametersNotification] {
    observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -159,15 +159,24 @@ import ScreenCaptureKit
  }
 
  // The display under the pointer owns the crosshair; the others show the frozen picture only. A drag stays on its display.
- func claim(_ view: SelectionView) -> Bool {
+ func setCursorHidden(_ hidden: Bool) {
+  guard cursorHidden != hidden else { return }
+  if hidden { NSCursor.hide() } else { NSCursor.unhide() }
+  cursorHidden = hidden
+ }
+ func claim(_ view: SelectionView, starting: Bool = false) -> Bool {
   if still { return false }
-  if let active, active !== view, active.dragging { return false }
+  if let active, active !== view {
+   guard !active.dragging, starting || active.pending == nil else { return false }
+   active.clearPending()
+  }
   if active !== view { active?.leave(); active = view }
   return true
  }
  func keyDown(_ event: NSEvent) {
   switch event.keyCode {
   case 53: cancel()
+  case 36, 76: if let active, let rect = active.pending, !active.dragging { finish(active, rect) }
   case 49: if !event.isARepeat { active?.setMoving(true) }
   case 123...126: active?.nudge(event.keyCode, by: event.modifierFlags.contains(.shift) ? 10 : 1)
   default: break
@@ -191,7 +200,7 @@ import ScreenCaptureKit
   guard AreaSelection.current === self else { return }
   observers.forEach { NotificationCenter.default.removeObserver($0) }; observers = []
   windows.forEach { $0.orderOut(nil) }
-  if cursorHidden { NSCursor.unhide(); cursorHidden = false }
+  setCursorHidden(false); NSCursor.arrow.set()
   AreaSelection.current = nil
   let completion = self.completion; self.completion = nil
   completion?(outcome)
@@ -232,6 +241,43 @@ final class SelectionWindow: NSPanel {
  override var canBecomeMain: Bool { true }
 }
 
+// Keep the initial grab offset so a handle can be picked up slightly outside the outline.
+@MainActor struct AreaAdjustment {
+ let original: CGRect
+ let start: CGPoint
+ let x, y: Int
+ var moves: Bool { x == 0 && y == 0 }
+
+ init?(_ rect: CGRect, at p: CGPoint) {
+  guard rect.insetBy(dx: -8, dy: -8).contains(p) else { return nil }
+  func side(_ value: CGFloat, _ low: CGFloat, _ high: CGFloat) -> Int {
+   let inset = min(8, (high - low) / 3)
+   return value <= low + inset ? -1 : value >= high - inset ? 1 : 0
+  }
+  original = rect; start = p
+  x = side(p.x, rect.minX, rect.maxX); y = side(p.y, rect.minY, rect.maxY)
+ }
+
+ func updated(at p: CGPoint, in bounds: CGRect, edges: [CGRect]) -> (CGRect, AreaSelection.Snap) {
+  let r = original, dx = (p.x - start.x).rounded(), dy = (p.y - start.y).rounded()
+  if moves {
+   return (r.offsetBy(dx: min(max(dx, -r.minX), bounds.maxX - r.maxX),
+                      dy: min(max(dy, -r.minY), bounds.maxY - r.maxY)), .init(point: p))
+  }
+  let target = CGPoint(x: x == 0 ? p.x : (x < 0 ? r.minX : r.maxX) + dx,
+                       y: y == 0 ? p.y : (y < 0 ? r.minY : r.maxY) + dy)
+  var snap = AreaSelection.snap(target, to: edges)
+  let left = x < 0 ? min(max(0, snap.point.x), r.maxX - 2) : r.minX
+  let right = x > 0 ? max(min(bounds.maxX, snap.point.x), r.minX + 2) : r.maxX
+  let bottom = y < 0 ? min(max(0, snap.point.y), r.maxY - 2) : r.minY
+  let top = y > 0 ? max(min(bounds.maxY, snap.point.y), r.minY + 2) : r.maxY
+  if x == 0 || snap.point.x != (x < 0 ? left : right) { snap.vertical = nil }
+  if y == 0 || snap.point.y != (y < 0 ? bottom : top) { snap.horizontal = nil }
+  snap.point = CGPoint(x: x == 0 ? p.x : x < 0 ? left : right, y: y == 0 ? p.y : y < 0 ? bottom : top)
+  return (CGRect(x: left, y: bottom, width: right - left, height: top - bottom), snap)
+ }
+}
+
 // One display's overlay: the frozen picture, a shade, the snap lines and the loupe, all as layers so following the
 // pointer only moves a few of them instead of redrawing the screen.
 @MainActor final class SelectionView: NSView {
@@ -250,7 +296,10 @@ final class SelectionWindow: NSPanel {
  private var lastCorner = CGPoint.zero
  private var flags: NSEvent.ModifierFlags = []
  private var moving = false
- var dragging: Bool { anchor != nil }
+ private(set) var pending: CGRect?
+ private var adjustment: AreaAdjustment?
+ private var didDrag = false
+ var dragging: Bool { anchor != nil || adjustment != nil }
 
  private let frozen = CALayer()
  private let shade = CAShapeLayer()
@@ -263,7 +312,7 @@ final class SelectionWindow: NSPanel {
  private let loupe = CALayer(), card = CALayer(), lens = CALayer(), lensImage = CALayer()
  private let lensGrid = CAShapeLayer(), lensCrossHalo = CAShapeLayer(), lensCross = CAShapeLayer(), lensCrossAccent = CAShapeLayer()
  private let readout = CATextLayer(), swatch = CALayer(), hex = CATextLayer()
- private let hint = CALayer()
+ private let hint = CALayer(), review = CALayer()
  // The frozen picture's bytes, for reading the color under the pointer. Copied once, off the main thread.
  private var pixels: CFData?
 
@@ -304,7 +353,7 @@ final class SelectionWindow: NSPanel {
   for shape in [brackets, snapEdge] { shape.shadowColor = .black; shape.shadowOpacity = 0.45; shape.shadowRadius = 1.5; shape.shadowOffset = .zero }
   crosshair.frame = bounds
   [verticalHalo, horizontalHalo, vertical, horizontal].forEach(crosshair.addSublayer)
-  [frozen, shade, borderHalo, border, brackets, snapEdge, crosshair, loupe, hint].forEach(root.addSublayer)
+  [frozen, shade, borderHalo, border, brackets, snapEdge, crosshair, loupe, hint, review].forEach(root.addSublayer)
   buildLoupe()
   for layer in [frozen, shade, crosshair, verticalHalo, horizontalHalo, vertical, horizontal, snapEdge, borderHalo, border, brackets, loupe, card, lens, lensImage, lensGrid, lensCrossHalo, lensCross, lensCrossAccent, readout, swatch, hex, hint] { layer.contentsScale = scale }
   shade.path = CGPath(rect: bounds, transform: nil)
@@ -350,6 +399,10 @@ final class SelectionWindow: NSPanel {
   let floor = screen.visibleFrame.minY - screen.frame.minY
   hint.frame = CGRect(x: ((bounds.width - image.size.width) / 2).rounded(), y: floor + 28, width: image.size.width, height: image.size.height)
   hint.isHidden = true
+  let instructions = AreaStyle.hintImage(review: true)
+  review.contentsScale = scale; review.contents = instructions.layerContents(forContentsScale: scale)
+  review.frame = CGRect(x: ((bounds.width - instructions.size.width) / 2).rounded(), y: floor + 28, width: instructions.size.width, height: instructions.size.height)
+  review.isHidden = true
  }
 
  // MARK: Pointer
@@ -361,20 +414,59 @@ final class SelectionWindow: NSPanel {
   addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
  }
  override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
- override func mouseMoved(with event: NSEvent) { guard owner?.claim(self) != false else { return }; flags = event.modifierFlags; move(to: location(event)) }
+ private func hover(_ point: CGPoint) {
+  guard let pending, let grab = AreaAdjustment(pending, at: point) else { NSCursor.crosshair.set(); return }
+  if grab.moves { NSCursor.openHand.set() }
+  else if grab.x == 0 { NSCursor.resizeUpDown.set() }
+  else if grab.y == 0 { NSCursor.resizeLeftRight.set() }
+  else { NSCursor.crosshair.set() }
+ }
+ func clearPending() {
+  guard pending != nil else { return }
+  pending = nil; setShade(0.2); render()
+ }
+ override func mouseMoved(with event: NSEvent) {
+  guard owner?.claim(self) == true else { return }
+  if pending != nil { hover(location(event)); return }
+  flags = event.modifierFlags; move(to: location(event))
+ }
  override func mouseExited(with event: NSEvent) { if !dragging, owner?.still == false { leave() } }
  override func mouseDown(with event: NSEvent) {
-  guard owner?.claim(self) != false else { return }
+  guard owner?.claim(self, starting: true) == true else { return }
+  if let pending, let grab = AreaAdjustment(pending, at: location(event)) {
+   adjustment = grab; didDrag = false
+   if grab.moves { NSCursor.closedHand.set() }
+   return
+  }
+  pending = nil; owner?.setCursorHidden(true)
   flags = event.modifierFlags; move(to: location(event))
   anchor = current; moving = false
   fadeHint()
   setShade(0.46)
   render()
  }
- override func mouseDragged(with event: NSEvent) { guard dragging, owner?.still == false else { return }; flags = event.modifierFlags; move(to: location(event)) }
+ override func mouseDragged(with event: NSEvent) {
+  guard dragging, owner?.still == false else { return }
+  flags = event.modifierFlags
+  guard let adjustment else { move(to: location(event)); return }
+  let p = location(event)
+  guard didDrag || !adjustment.moves || hypot(p.x - adjustment.start.x, p.y - adjustment.start.y) >= 3 else { return }
+  didDrag = true
+  let (rect, snap) = adjustment.updated(at: p, in: bounds, edges: flags.contains(.command) ? [] : edges)
+  pending = rect; snapped = snap; current = snap.point
+  if !adjustment.moves { owner?.setCursorHidden(true); pointer = current }
+  render()
+ }
  override func mouseUp(with event: NSEvent) {
   guard dragging, owner?.still == false else { return }
-  if let rect = selection, rect.width >= 2, rect.height >= 2 { owner?.finish(self, rect); return }
+  if let rect = selection, rect.width >= 2, rect.height >= 2 {
+   if event.modifierFlags.contains(.control) || (adjustment?.moves == true && !didDrag) {
+    owner?.finish(self, rect); return
+   }
+   pending = rect; adjustment = nil; anchor = nil; moving = false; pointer = nil
+   owner?.setCursorHidden(false); hover(location(event)); render()
+   return
+  }
   // A click without a drag selects nothing; carry on as before.
   anchor = nil; moving = false; setShade(0.2); render()
  }
@@ -420,11 +512,11 @@ final class SelectionWindow: NSPanel {
   render()
  }
 
- func setFlags(_ flags: NSEvent.ModifierFlags) { self.flags = flags; if let pointer { move(to: pointer) } }
- func setMoving(_ on: Bool) { guard dragging || !on else { return }; moving = on }
+ func setFlags(_ flags: NSEvent.ModifierFlags) { self.flags = flags; if pending == nil, let pointer { move(to: pointer) } }
+ func setMoving(_ on: Bool) { guard anchor != nil || !on else { return }; moving = on }
  // Arrow keys move the pointer one point at a time (ten with Shift) for an exact edge.
  func nudge(_ key: UInt16, by step: CGFloat) {
-  guard let p = pointer, let window else { return }
+  guard pending == nil, let p = pointer, let window else { return }
   let delta = key == 123 ? CGPoint(x: -step, y: 0) : key == 124 ? CGPoint(x: step, y: 0) : key == 125 ? CGPoint(x: 0, y: -step) : CGPoint(x: 0, y: step)
   let next = CGPoint(x: min(max((p.x + delta.x).rounded(), 0), bounds.width), y: min(max((p.y + delta.y).rounded(), 0), bounds.height))
   let global = window.convertPoint(toScreen: next), top = NSScreen.screens.first?.frame.maxY ?? 0
@@ -454,6 +546,7 @@ final class SelectionWindow: NSPanel {
 
  // Shift makes it square, Option grows it from the point where the drag started.
  var selection: CGRect? {
+  if let pending { return pending }
   guard var a = anchor else { return nil }
   var b = current
   if flags.contains(.shift) {
@@ -485,6 +578,12 @@ final class SelectionWindow: NSPanel {
   if let selection { shadePath.addRect(selection) }
   shade.path = shadePath
   drawSelection(selection)
+  review.isHidden = pending == nil || dragging
+  if let pending {
+   let bottom = screen.visibleFrame.minY - screen.frame.minY + 28
+   review.frame.origin.y = pending.minY < bottom + review.bounds.height + 12 && pending.midY < bounds.midY
+    ? screen.visibleFrame.maxY - screen.frame.minY - review.bounds.height - 28 : bottom
+  }
   guard let pointer else {
    crosshair.isHidden = true; loupe.isHidden = true; snapEdge.path = nil
    return
@@ -530,7 +629,7 @@ final class SelectionWindow: NSPanel {
  }
  // A hairline just outside the selection, and viewfinder brackets at its corners.
  private func drawSelection(_ rect: CGRect?) {
-  guard let r = rect, dragging else { border.path = nil; borderHalo.path = nil; brackets.path = nil; brackets.shadowPath = nil; return }
+  guard let r = rect else { border.path = nil; borderHalo.path = nil; brackets.path = nil; brackets.shadowPath = nil; return }
   let outline = CGMutablePath(), outlineHalo = CGMutablePath()
   for side in [CGRect(x: r.minX - px, y: r.maxY, width: r.width + 2 * px, height: px), CGRect(x: r.minX - px, y: r.minY - px, width: r.width + 2 * px, height: px),
                CGRect(x: r.minX - px, y: r.minY, width: px, height: r.height), CGRect(x: r.maxX, y: r.minY, width: px, height: r.height)] {
@@ -544,6 +643,14 @@ final class SelectionWindow: NSPanel {
    let corner = CGPoint(x: x + sx * out, y: y + sy * out)
    marks.move(to: CGPoint(x: corner.x, y: corner.y - sy * arm)); marks.addLine(to: corner); marks.addLine(to: CGPoint(x: corner.x - sx * arm, y: corner.y))
   }
+  if pending != nil {
+   for y in [r.minY - out, r.maxY + out] where r.width > 56 {
+    marks.move(to: CGPoint(x: r.midX - 8, y: y)); marks.addLine(to: CGPoint(x: r.midX + 8, y: y))
+   }
+   for x in [r.minX - out, r.maxX + out] where r.height > 56 {
+    marks.move(to: CGPoint(x: x, y: r.midY - 8)); marks.addLine(to: CGPoint(x: x, y: r.midY + 8))
+   }
+  }
   brackets.path = marks; brackets.shadowPath = marks.copy(strokingWithWidth: weight, lineCap: .round, lineJoin: .round, miterLimit: 4)
  }
 
@@ -551,7 +658,8 @@ final class SelectionWindow: NSPanel {
   let size = SelectionView.cardSize, gap: CGFloat = 22, margin: CGFloat = 8
   // Beside the crosshair, on the side away from the selection so it never covers what you are framing.
   var right = true, below = true
-  if let anchor, dragging { right = current.x >= anchor.x; below = current.y <= anchor.y }
+  if let adjustment { right = adjustment.x >= 0; below = adjustment.y <= 0 }
+  else if let anchor, dragging { right = current.x >= anchor.x; below = current.y <= anchor.y }
   var x = right ? c.x + gap : c.x - gap - size.width
   var y = below ? c.y - gap - size.height : c.y + gap
   if x + size.width > bounds.width - margin { x = c.x - gap - size.width } else if x < margin { x = c.x + gap }
@@ -630,9 +738,11 @@ enum AreaStyle {
   let components = rgb.map { premultiplied ? min(1, CGFloat($0) / CGFloat(alpha)) : CGFloat($0) / 255 } + [1]
   return CGColor(colorSpace: space, components: components)
  }
- // "Drag to capture", then each key in a small cap with what it does.
- static func hintImage() -> NSImage {
-  let items: [(key: String?, label: String)] = [(nil, "Drag to capture"), ("Space", "Move"), ("⇧", "Square"), ("⌥", "From Center"), ("⌘", "No Snapping"), ("←→", "Nudge"), ("esc", "Cancel")]
+ // Show the relevant actions before drawing and while adjusting the crop.
+ static func hintImage(review: Bool = false) -> NSImage {
+  let items: [(key: String?, label: String)] = review
+   ? [(nil, "Drag edges to resize · Drag inside to move · Click inside to capture"), ("↩", "Capture"), ("esc", "Cancel")]
+   : [(nil, "Drag to select"), ("⌃", "Capture on release"), ("Space", "Move"), ("⇧", "Square"), ("⌥", "From Center"), ("⌘", "No Snapping"), ("←→", "Nudge"), ("esc", "Cancel")]
   let labelFont = NSFont.systemFont(ofSize: 12), keyFont = NSFont.systemFont(ofSize: 11, weight: .medium)
   let lead: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor(white: 1, alpha: 0.95)]
   let label: [NSAttributedString.Key: Any] = [.font: labelFont, .foregroundColor: NSColor(white: 1, alpha: 0.7)]

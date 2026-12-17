@@ -1725,6 +1725,22 @@ extension ContentView {
  check(AreaSelection.snap(CGPoint(x:104,y:200),to:stack) == AreaSelection.Snap(point:CGPoint(x:100,y:200),vertical:100...400))
  check(AreaSelection.snap(CGPoint(x:497,y:150),to:stack).vertical == nil && AreaSelection.snap(CGPoint(x:200,y:103),to:stack).horizontal == 100...300)
  check(AreaSelection.snap(CGPoint(x:400,y:396),to:stack) == AreaSelection.Snap(point:CGPoint(x:400,y:400),horizontal:100...500) && AreaSelection.snap(CGPoint(x:200,y:200),to:stack) == AreaSelection.Snap(point:CGPoint(x:200,y:200)))
+ // Resize against the opposite edge, preserving the grab offset. Then resize the new box again.
+ do {
+  let display = CGRect(x:0,y:0,width:800,height:600)
+  let right = AreaAdjustment(backWindow,at:CGPoint(x:504,y:200))!
+  let resized = right.updated(at:CGPoint(x:554,y:260),in:display,edges:[]).0
+  check(resized == CGRect(x:100,y:100,width:450,height:300))
+  let corner = AreaAdjustment(resized,at:CGPoint(x:100,y:400))!
+  check(corner.updated(at:CGPoint(x:-20,y:650),in:display,edges:[]).0 == CGRect(x:0,y:100,width:550,height:500))
+  check(corner.updated(at:CGPoint(x:700,y:30),in:display,edges:[]).0 == CGRect(x:548,y:100,width:2,height:2))
+  let bottom = AreaAdjustment(resized,at:CGPoint(x:200,y:100))!
+  let snapped = bottom.updated(at:CGPoint(x:303,y:248),in:display,edges:[frontWindow])
+  check(snapped.0 == CGRect(x:100,y:250,width:450,height:150) && snapped.1.vertical == nil)
+  let move = AreaAdjustment(resized,at:CGPoint(x:200,y:200))!
+  check(move.updated(at:CGPoint(x:790,y:0),in:display,edges:stack).0 == CGRect(x:350,y:0,width:450,height:300))
+  check(AreaAdjustment(resized,at:CGPoint(x:60,y:120)) == nil)
+ }
  // The color under the pointer reads the same from BGRA bytes (what ScreenCaptureKit returns), RGBA bytes, and by drawing.
  for info in [CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue, CGImageAlphaInfo.premultipliedLast.rawValue] {
   let context = CGContext(data:nil,width:2,height:1,bitsPerComponent:8,bytesPerRow:8,space:CGColorSpace(name:CGColorSpace.sRGB)!,bitmapInfo:info)!
