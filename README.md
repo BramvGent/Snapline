@@ -1,5 +1,10 @@
 # Snapline
-A local macOS screenshot workspace built in SwiftUI and AppKit. No dependencies or network calls.
+
+Snapline is a macOS menu bar app for capturing screenshots, marking them up and sharing them as PNGs. Freeze a moving screen, draw attention to a detail, or add numbered notes without covering the image.
+
+Built with SwiftUI and AppKit for macOS 13 and later. Snapline has no third-party dependencies and makes no network requests.
+
+![Snapline editor showing an arrow, a rectangle and numbered notes alongside an example capture](shots/editor.png)
 
 A native Windows preview is in development. See [Windows release notes](windows/RELEASE_NOTES.md) for capture behavior, settings and platform differences.
 
@@ -7,63 +12,76 @@ To package Windows builds on Windows with the .NET 10 SDK, run `.\scripts\releas
 
 To check the Windows interface without opening any windows, render a view to a PNG: `Snapline.exe --screenshot shots\editor.png --view editor`. Views are `editor`, `history`, `empty`, `settings` (add `--tab general|capture|shortcuts`), `markup`, `thumbnail`, `overlay`, `overlay-drag`, `overlay-window` and `icons` (the app and tray icons at each size). Add `--dark` or `--light` to choose a theme. Screenshots use demo captures and never read or change your history or settings. `Snapline.exe --make-icon <path>` regenerates `Snapline.ico`.
 
-First preview release: **0.1.0**, macOS 13+, Apple silicon. See [release notes](RELEASE_NOTES.md) for installation and limitations.
+## Run from source
 
-Package a release: `bash scripts/release.sh`. Install it locally with `bash scripts/install.sh`, which signs the installed copy with your Apple Development certificate (if you have one) so the Screen Recording permission survives rebuilds. This builds and tests the optimized executable, creates an ad-hoc signed `Snapline.app`, and writes a ZIP, drag-to-Applications DMG, and SHA-256 checksums to `dist/`. A Developer ID certificate and notarization are required for a trusted public distribution; this local preview does not include them.
+The [0.1.0 preview](RELEASE_NOTES.md) is available as source. On a Mac with Xcode 15 or newer, or equivalent Command Line Tools with Swift 5.9 and the macOS 14 SDK or newer, run the following in Terminal.
 
-Besides screenshots, Snapline can tidy the menu bar: an arrow that hides the icons you rarely need, in the manner of Hidden Bar and Bartender. See "Menu bar items" below.
+```sh
+git clone https://github.com/BramvGent/Snapline.git
+cd Snapline
+swift build
+.build/debug/Snapline
+```
 
-Build: `CLANG_MODULE_CACHE_PATH="$PWD/.cache/clang" SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.cache/swift" swift build --disable-sandbox`
-Run: `.build/debug/Snapline`
-State checks: `.build/debug/Snapline --self-test`
-Render timing: `.build/debug/Snapline --bench` compares full and cached preview work per update on a synthetic 5120 × 2880 capture.
-Menu bar check: `.build/debug/Snapline --menubar-check`
-Image check: `.build/debug/Snapline --screenshot shots/now.png`
+Look for the viewfinder in the menu bar. Allow **Screen Recording** in System Settings → Privacy & Security when prompted. Closing the editor leaves Snapline running. Choose **Quit Snapline** from the menu bar to exit.
 
-Working: native area/window/fullscreen capture through the macOS screenshot utility, timer, image opening and file drop, arrows/rectangles/text/solid redaction, undo/redo, flattened PNG saving, clipboard, floating pins, Vision OCR and persistent capture history. Capture shortcuts can be recorded in Settings, checked for duplicate/standard conflicts, restored to defaults, and saved between launches. Capture shortcuts work system-wide; unavailable combinations are reported in Settings. History supports search, inline rename and right-click deletion, with editable annotations restored at launch and per-capture undo/redo available until quit. Command-O/V/S/Z, Shift-Command-Z and Command-comma support everyday actions.
+## Take a screenshot
 
-In Settings, capture shortcuts can use punctuation keys with Command, Control, or Option. Try Option-comma, Option-period, or Option-slash. Command-comma opens Settings.
+| Capture | Default shortcut | What happens next |
+| --- | --- | --- |
+| Area | ⇧⌘2 | Drag to select a region, press Return, then annotate it in Quick Markup. |
+| Window | ⇧⌘3 | Pick a window to open it in Quick Markup. |
+| Screen | ⇧⌘4 | Capture the main display and show a floating thumbnail. |
 
-Early release limitations: Window and Screen captures still go through screencapture; Area uses ScreenCaptureKit on macOS 14 and later. No scrolling, QR, custom actions, URL scheme, App Intents, updater, signing or notarization. Full roadmap remains in the supplied project specification. The inspector and export use solid redaction for safe irreversible removal.
+macOS also uses ⇧⌘3 and ⇧⌘4. If a shortcut is unavailable, choose another in **Settings → Shortcuts**. Each mode has its own timer, pointer, clipboard and destination settings.
 
-All interface artwork uses system symbols and original layout. License decision remains open; no third-party assets or dependencies included.
+On macOS 14 and later, Area freezes all displays and snaps to window edges. Hold Command for free placement, Space to move the selection, Shift for a square or Option to draw from the center. Release to adjust the box. Drag an edge or corner to resize, drag inside to move, or drag outside to start over. Click inside or press Return to capture. To skip adjustment, hold Control as you release the drag. Escape cancels.
 
-Capture flow: Area uses drag selection, Window uses window selection, and Fullscreen captures the main display. Escape cancels interactive selection.
+Snapline falls back to the system crosshair on macOS 13 or if it can't freeze the display.
 
-Area selection: on macOS 14 and later, Area freezes every display the moment it starts and shows Snapline's own crosshair over the frozen picture: hairlines across the whole display, a loupe with the exact pixels, the position or selection size, and the color under the pointer as a hex code. Edges snap to visible window edges and the bottom of the menu bar (the line turns the accent color); hold Command to place them freely. Space moves the selection while dragging, Shift makes it square, Option grows it from the center, the arrow keys move the pointer one point (ten with Shift), and Escape or a right-click cancels. Release to adjust the box. Drag an edge or corner to resize, drag inside to move, or drag outside to start over. Click inside or press Return to capture. To skip adjustment, hold Control as you release the drag. The capture is a crop of the frozen picture at full Retina resolution, so it shows exactly what was on screen when you pressed the shortcut. If ScreenCaptureKit cannot take the picture, and on macOS 13, Area falls back to the system crosshair. The code is in `Sources/Snapline/AreaSelection.swift`; `--demo --selection --screenshot shots/selection.png` draws a selection in progress and `--hover` the crosshair before the drag. Each mode remembers its own delay, pointer inclusion, automatic original-image clipboard copy and destination (floating thumbnail, editor, or keep working). Window shadows are optional. The thumbnail offers Edit, Copy, Save and dismiss, with configurable corner, size and timeout (including until dismissed). Edit focuses the workspace for arrows, shapes, text, redaction and freehand drawing; copy/save flatten annotations. Optional capture sound and all capture preferences persist across launches.
+## Mark up and share
 
-Drag export: drag the floating thumbnail, a sidebar capture, or a tile image in All Captures to share it as a named PNG. The export includes all annotations and the notes column. A capture from history that is not open is read from disk for the export without replacing the open capture's image. Unlike Copy and Save, the PNG is encoded when the drag starts, because the drop needs the file at once. A successful drop dismisses the floating thumbnail.
+- In Quick Markup, press Return to copy and close, or open the editor to keep working.
+- Press **V** to select a mark. Drag it to move it, drag a handle to resize it, or press Delete to remove it. Click selected text or a counter again to edit its contents.
+- Use **N** for numbered notes. Notes appear in a column beside the image and travel with the exported PNG.
+- Drag a thumbnail into another app, save a PNG, or select multiple images in All Captures to export them together. You can also pin a capture above other windows or use Copy Text for on-device OCR.
 
-Annotation update: live previews for arrows, rectangles, ellipses, lines, filled rectangles, highlighters, counters, text, pencil and solid redaction. Select and drag to move annotations; Apply style changes color, width and text; delete removes the selected object. Undo/redo tracks drawing, moves, styles and deletion per capture. Canvas and export share the same renderer at source pixel resolution. The editor redraws only affected tiles during drags and caches stable blur and pixelate results. The sidebar, gallery and floating thumbnail use small cached previews (the stored 512-pixel thumbnail for captures in history), so browsing never loads a full-size original. Vision recognition and PNG encoding run in the background. The latest copy or OCR request controls the clipboard. New installations show a small four-second thumbnail and copy automatically. Clicking the image opens the editor. Existing saved capture settings are respected.
+<details>
+<summary>All markup shortcuts</summary>
 
-Validation: `--demo --screenshot shots/editor.png` renders an original example image; `--self-test` checks per-capture undo, style/deletion undo, flattened solid redaction, capture defaults, clipboard ordering, byte-for-byte agreement between preview tiles and full renders, disk history round trips, expiry and corrupt-entry recovery, and drag export filenames, payloads and flattened pixels (including a stored capture whose original is not loaded yet).
+| Keys | Tools |
+| --- | --- |
+| V, A, L | Select, arrow, line |
+| R, O, F | Rectangle, ellipse, filled rectangle |
+| D, H, S | Draw, highlighter, spotlight |
+| T, N | Text, numbered note |
+| B, P, X | Blur, pixelate, redact |
+| ⌘Z, ⇧⌘Z | Undo, redo |
 
-Capture history: Snapline keeps original images and editable annotations locally in `~/Library/Application Support/Snapline/History`. Settings > General keeps captures for 7 days by default, enough to revisit a recent capture while limiting how long sensitive originals stay on disk. Choose Until Quit, 30 Days, or Forever, or use Clear History to remove stored captures. Switching to Until Quit clears existing history after confirmation and keeps new captures in memory. An orange dot means the capture has no exported PNG. After export, the inspector shows the file path and Show in Finder. Save again to include later edits. Exported PNGs remain in their chosen locations when history is cleared or expires.
+</details>
 
-Editor update: the Counter tool places a number and opens a note field beside it; notes are listed in a white column to the right of the capture and are part of Copy, Save PNG and Pin. Click a number or its note to edit or delete it; remaining numbers renumber. The Text tool types directly on the capture. Color and width changes apply to the selected mark immediately (one undo step per burst). Tool keys: V select, A arrow, R rectangle, O ellipse, L line, F fill, H highlight, S spotlight, N counter, D draw, T text, B blur, P pixelate, X redact; Delete removes the selected mark and Escape deselects.
+## Privacy and history
 
-Blur and Pixelate: drag over an area to blur or pixelate it. Line width sets the strength (blur radius or block size). The effect uses the capture's own pixels, clamped at the area's edges so nothing outside leaks in, and it is flattened into Copy, Save and Pin like any other mark. For passwords and personal details Redact is still the safer choice, since a light blur can sometimes be reversed.
+**Automatic copy is on by default.** The original can reach the clipboard before you add a redaction. For sensitive captures, turn off automatic copying in the capture mode first. Use **Redact** for a solid cover, then copy or export the finished image. Blur and pixelation can leave information readable.
 
-Spotlight: drag around what matters and the rest of the capture is dimmed. Drag again to light up more areas; overlapping areas stay bright where they meet. Line width sets how dark the rest gets, from a light dim to nearly black. The dimming belongs to the capture itself, so arrows, text and numbers stay at full brightness wherever they are, and Blur or Pixelate outside a spotlight is dimmed along with the capture. Spotlights share one dimmed layer: the newest sets how dark it is, and changing the width of a selected spotlight changes all of them. A click without a drag adds nothing.
+PNG exports flatten the annotations. Snapline keeps the **original** and editable marks separately in `~/Library/Application Support/Snapline/History` for seven days by default. In **Settings → General**, choose Until Quit for in-memory history, change retention, or clear stored captures. Clearing history leaves exported files and clipboard contents alone.
 
-Menu bar: Snapline runs as a menu bar app with no Dock icon. The viewfinder icon in the menu bar offers Capture Area, Capture Window, Capture Screen, Open Snapline, Open Image, Settings and Quit. Closing the window leaves it running; Command-Q or Quit Snapline ends it.
+The optional **Find a Menu Bar Item** command needs Accessibility access. Menu bar spacing changes apply across apps. Hiding menu bar icons is currently disabled.
 
-Turned off for now: since macOS 27.2 a divider wider than the free room no longer pushes its neighbours away (macOS caps its width at 5,000 points and parks it at the left end), so hiding does nothing. `MenuBarManager.available` in `Sources/Snapline/MenuBar.swift` is false until that is solved: Snapline adds no arrow or dividers, Settings says the feature is not available, and the saved arrangement and settings are kept. Icon spacing and Find a Menu Bar Item still work, and `--menubar-check` still runs the real thing. The rest of this section describes the feature as it works when it is on.
+## Development
 
-Menu bar items: with Hide Menu Bar Items on in Settings (the default), Snapline adds an arrow and a thin divider to the menu bar. Click the arrow to hide every icon to the left of the divider, click again to bring them back. Hold Command and drag an icon, or the divider itself, to choose what is hidden; macOS remembers the arrangement. The optional Always-Hidden Section adds a dashed divider further left: icons beyond it stay hidden until you Option-click the arrow. Hide Again Automatically tucks the icons away after 5 seconds to 1 minute, but not while the pointer is in the menu bar, a mouse button is down or a menu is open. Show When the Pointer Is in the Menu Bar reveals the hidden icons when the pointer rests at the top of the screen and hides them again when it leaves and no menu is open. Right-click the arrow for its menu. Show or Hide Menu Bar Items can be given a global shortcut in Settings (there is no default; Delete removes it while recording), and the viewfinder menu has the same command. Open Snapline at Login is in the same section; started that way, Snapline skips opening its window.
+Run the built-in checks from a logged-in macOS desktop.
 
-How it works: macOS lays menu bar items out from the right, so making the divider 10,000 points wide pushes everything to its left off the screen. No permissions, no private API, and other apps' icons are never touched. The arrow must be to the right of the divider, or it would be pushed away with the rest: Snapline checks the real positions before every push and refuses with an explanation when they are the wrong way round, and if the arrow is still not on screen afterwards it brings everything back. The code is in `Sources/Snapline/MenuBar.swift`. `--menubar-check` runs it against the live menu bar for about ten seconds (the icons flicker) and prints the positions and the number of visible icons in each state; run it after a macOS update to see whether the layout rules changed. 
+```sh
+.build/debug/Snapline --self-test
+```
 
-Icon spacing: Settings > Menu Bar > Spacing sets the gap macOS leaves between all menu bar icons: Default (16 points), Small (10) or Tiny (6). It is a macOS setting that System Settings has no control for (`NSStatusItemSpacing` and `NSStatusItemSelectionPadding`), so it applies to every app, and each app picks it up the next time it opens; log out and back in to apply it everywhere.
+The checks cover annotation edits, rendering, redaction, clipboard ordering, history recovery and drag exports. Use `--bench` to measure rendering on a synthetic 5120 × 2880 capture. See the [interface notes](DESIGN.md) for demo screenshots and layout details.
 
-Finding a menu bar item: Find a Menu Bar Item (the arrow's right-click menu, the viewfinder menu, or a global shortcut you record in Settings) opens a small panel under the menu bar listing every item with its app icon, hidden ones first. Type to filter, use the arrow keys and Return or click to open the item's menu, Escape to close. A hidden item is shown for as long as its menu is open, then tucked away again. This part needs the Accessibility permission, because that is the only supported way to ask other apps for their menu bar items and to press one; the panel asks for it the first time. Hiding and showing work without it. The code is in `Sources/Snapline/MenuBarItems.swift`; `--menubar-items` prints the list the panel would show, and `--demo --finder --screenshot shots/finder.png` draws the panel.
+To build a local app bundle, run `bash scripts/release.sh`. It tests the optimized app and writes a ZIP, DMG and SHA-256 checksums for the build machine's architecture to `dist/`. The app is ad-hoc signed and has not been notarized.
 
-The bar, the notch and crowded menu bars: on a MacBook the notch takes the middle of the menu bar, and macOS leaves out the icons that do not fit to the right of it. A long row of menus does the same on any display. Showing the hidden section in the menu bar is then no use, because the icons that come back are the ones macOS drops. Settings > Menu Bar > Show Hidden Items chooses where they go: In the Menu Bar, In a Bar Below It, or In a Bar When They Do Not Fit (the default). The bar is a strip under the menu bar with one icon per hidden item, in menu bar order; icons that macOS has left out are added at its right end, after a thin line. Click an icon to open it (a hidden one is shown in the menu bar for as long as its menu is open, one that was left out opens where it would have been), or use the left and right arrow keys and Return. Escape, a click anywhere else, or the arrow again closes the bar. Option-click the arrow to include the always-hidden section. With Show When the Pointer Is in the Menu Bar on, the bar opens and closes with the pointer too. The bar shows each app's icon, not a picture of its menu bar icon, and needs the Accessibility permission like the finder; without it the items show in the menu bar as before.
+Optionally, `bash scripts/install.sh` quits and replaces `/Applications/Snapline.app`, signs it with a local Apple Development identity if available, and launches it. Save any pending work first.
 
-How the room is judged: the room next to a notch is known exactly (the part of the display to the right of it), so Snapline adds up what the items need and goes straight to the bar when that is too much. The room next to an app's menus is not known, so after showing items in the menu bar it looks at the result and switches to the bar when something was left out. An item macOS leaves out keeps its window and its place in the row, but the window list marks it as not on screen; that needs no permission to read. The finder marks such items "Does Not Fit", and Settings says how many there are right now, and when Snapline's own arrow is one of them. The code is in `Sources/Snapline/MenuBarShelf.swift`. `--menubar-check` also reports the room, what is left out, and whether the bar opens; `--menubar-room 500` makes every display count as having 500 points of room, to try the bar on a Mac without a notch; `--demo --bar --screenshot shots/bar.png` draws the bar (add `--all` for the always-hidden items).
+## License
 
-Not there yet: pictures of the real menu bar icons in the bar (it shows app icons), triggers (show an icon when the battery is low, on a certain network and so on), profiles, custom items and menu bar styling.
-
-Quick markup: after an Area or Window capture, the screen pauses behind a dimmed, blurred backdrop with the capture in front and the full tool dock beneath it (all tools, undo/redo, color and width, Save, Open in editor). Return or Copy copies the annotated image and closes; Escape or Done closes and keeps the capture in history (with automatic copy on, the annotated version replaces the original on the clipboard). Tool keys, Delete, Command-Z and Shift-Command-Z work as in the editor. It is the new default "Then" choice for Area and Window; preferences still on the old thumbnail default move over once, while an explicit Open editor or Keep working choice is kept. Preview it with `--demo --markup --screenshot shots/markup.png`.
-
-Interface: the window is built from the system's own parts and follows the look of macOS: a split view with a translucent sidebar, a unified toolbar (capture, open, copy, save, search and an inspector toggle), stock controls, the accent color from System Settings, and light and dark mode. The sidebar lists All Captures and capture history; right-click a capture to rename or delete it. Search in the toolbar filters All Captures by name. Settings is a separate window with General, Capture, Menu Bar and Shortcuts tabs across the top; add `--tab general`, `capture`, `menubar` or `shortcuts` to `--settings` to open one for a `--screenshot`. Annotation colors are the standard red, orange, yellow, green, blue, purple and pink, with red as the default. Design notes are in [DESIGN.md](DESIGN.md). Add `--dark` to a `--screenshot` run to check the dark appearance, and `--demo --thumbnail` to check the floating thumbnail.
+No open-source license has been selected.

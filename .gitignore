@@ -5,5 +5,15 @@
 *.xcodeproj
 xcuserdata/
 dist/
+
+# Local configuration and signing material
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.pem
+*.mobileprovision
+*.provisionprofile
 windows/**/bin/
 windows/**/obj/
