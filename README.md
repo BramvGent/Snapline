@@ -1,6 +1,12 @@
 # Snapline
 A local macOS screenshot workspace built in SwiftUI and AppKit. No dependencies or network calls.
 
+A native Windows preview is in development. See [Windows release notes](windows/RELEASE_NOTES.md) for capture behavior, settings and platform differences.
+
+To package Windows builds on Windows with the .NET 10 SDK, run `.\scripts\release-windows.ps1` from PowerShell. It creates self-contained x64 and Arm64 ZIPs with SHA-256 checksums in `dist/`. Use `-Architecture x64` or `-Architecture arm64` to package one architecture. The script packages the app without launching it or running tests.
+
+To check the Windows interface without opening any windows, render a view to a PNG: `Snapline.exe --screenshot shots\editor.png --view editor`. Views are `editor`, `history`, `empty`, `settings` (add `--tab general|capture|shortcuts`), `markup`, `thumbnail`, `overlay`, `overlay-drag`, `overlay-window` and `icons` (the app and tray icons at each size). Add `--dark` or `--light` to choose a theme. Screenshots use demo captures and never read or change your history or settings. `Snapline.exe --make-icon <path>` regenerates `Snapline.ico`.
+
 First preview release: **0.1.0**, macOS 13+, Apple silicon. See [release notes](RELEASE_NOTES.md) for installation and limitations.
 
 Package a release: `bash scripts/release.sh`. Install it locally with `bash scripts/install.sh`, which signs the installed copy with your Apple Development certificate (if you have one) so the Screen Recording permission survives rebuilds. This builds and tests the optimized executable, creates an ad-hoc signed `Snapline.app`, and writes a ZIP, drag-to-Applications DMG, and SHA-256 checksums to `dist/`. A Developer ID certificate and notarization are required for a trusted public distribution; this local preview does not include them.

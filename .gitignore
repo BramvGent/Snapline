@@ -5,3 +5,5 @@
 *.xcodeproj
 xcuserdata/
 dist/
+windows/**/bin/
+windows/**/obj/
