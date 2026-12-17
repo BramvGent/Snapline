@@ -76,10 +76,34 @@ struct CaptureShortcut: Codable, Equatable {
  var modifiers: UInt
  var flags: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: modifiers) }
  var label: String { (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "") + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "") + key.uppercased() }
- static let defaults: [String: CaptureShortcut] = ["Area": .init(key: "2", code: 19, modifiers: NSEvent.ModifierFlags([.command,.shift]).rawValue), "Window": .init(key: "3", code: 20, modifiers: NSEvent.ModifierFlags([.command,.shift]).rawValue), "Fullscreen": .init(key: "4", code: 21, modifiers: NSEvent.ModifierFlags([.command,.shift]).rawValue)]
- // Everything a global shortcut can do. The captures have defaults; showing and hiding menu bar items has none until you record one.
- static let actions = ["Area", "Window", "Fullscreen", "MenuBar", "FindItem"]
- static func title(_ action: String) -> String { action == "MenuBar" ? "Show or Hide Menu Bar Items" : action == "FindItem" ? "Find a Menu Bar Item" : "Capture \(action == "Fullscreen" ? "Screen" : action)" }
+ static let defaults: [String: CaptureShortcut] = [
+  "Area": .init(key:"2",code:19,modifiers:NSEvent.ModifierFlags([.command,.shift]).rawValue),
+  "Window": .init(key:"3",code:20,modifiers:NSEvent.ModifierFlags([.command,.shift]).rawValue),
+  "Fullscreen": .init(key:"4",code:21,modifiers:NSEvent.ModifierFlags([.command,.shift]).rawValue),
+  "PasteStack": .init(key:"v",code:9,modifiers:NSEvent.ModifierFlags([.command,.option]).rawValue),
+  "PickCaptures": .init(key:"v",code:9,modifiers:NSEvent.ModifierFlags([.command,.shift]).rawValue)
+ ]
+ static let required = ["Area","Window","Fullscreen"]
+ static let actions = required + ["PasteStack","PickCaptures","MenuBar","FindItem"]
+ static func title(_ action: String) -> String {
+  switch action {
+  case "PasteStack": return "Paste Capture Stack"
+  case "PickCaptures": return "Choose Recent Captures"
+  case "MenuBar": return "Show or Hide Menu Bar Items"
+  case "FindItem": return "Find a Menu Bar Item"
+  default: return "Capture \(action == "Fullscreen" ? "Screen" : action)"
+  }
+ }
+ static func restored(_ saved: [String:CaptureShortcut], legacy: Bool) -> [String:CaptureShortcut] {
+  guard Set(saved.keys).isSuperset(of:required), Set(saved.keys).isSubset(of:actions) else { return defaults }
+  var result = saved
+  if legacy {
+   for (action, shortcut) in defaults where result[action] == nil {
+    if !result.values.contains(where:{ $0.code == shortcut.code && $0.modifiers == shortcut.modifiers }) { result[action] = shortcut }
+   }
+  }
+  return result
+ }
  private static let recordableCharacters = CharacterSet.alphanumerics.union(.punctuationCharacters).union(.symbols)
 
  static func recorded(from event: NSEvent, flags: NSEvent.ModifierFlags) -> CaptureShortcut? {
@@ -166,6 +190,7 @@ final class GlobalShortcuts {
  // One preview path for the sidebar, grid and floating thumbnail, never a full-size load: a capture stored in history uses its
  // 512-pixel thumbnail file (bounded cache in Shot); one still in memory gets a 512-pixel copy of its original, dropped once stored.
  private var thumbnails: [UUID: NSImage] = [:]
+ func invalidateCropPreview(_ id: UUID) { thumbnails[id] = nil; autoCopiedShot = nil }
  func thumbnail(_ shot: Shot) -> NSImage {
   guard let original = shot.original else { thumbnails[shot.id] = nil; return shot.thumbnail }
   if let image = thumbnails[shot.id] { return image }
@@ -209,11 +234,13 @@ final class GlobalShortcuts {
  // Quick markup: right after a capture the screen pauses behind a dimmed, blurred backdrop with the capture and the tool dock in front.
  static let markupTitle = "Snapline Quick Markup"
  var markup: NSPanel?
+ var markupArea: AreaCrop?
  var markupAutoCopy = false
  var markupRestore: (() -> Void)?
- func showMarkup(_ id: UUID, screen: NSScreen?, autoCopy: Bool, restore: (() -> Void)?) {
+ func showMarkup(_ id: UUID, screen: NSScreen?, autoCopy: Bool, area: AreaCrop? = nil, restore: (() -> Void)?) {
   dismissPreview(); dismissMarkup()
   select(id)
+  markupArea = area
   markupAutoCopy = autoCopy; markupRestore = restore
   let frame = (screen ?? NSScreen.main)?.frame ?? NSRect(x:0,y:0,width:1440,height:900)
   let panel = MarkupPanel(contentRect:frame, styleMask:[.borderless], backing:.buffered, defer:false)
@@ -226,7 +253,13 @@ final class GlobalShortcuts {
   NSApp.activate(ignoringOtherApps:true); panel.makeKeyAndOrderFront(nil)
   status = "Mark up your capture. Return copies, Escape finishes."
  }
- func dismissMarkup() { finishNote(); markup?.orderOut(nil); markup = nil }
+ func dismissMarkup() {
+  finishNote(); markup?.orderOut(nil); markup = nil
+  if markupArea != nil {
+   markupArea = nil
+   if let shot = shots.first(where:{ $0.id == selected }) { historyChanged(shot) }
+  }
+ }
  // Finishing keeps the marks in the session. With automatic copy on, the clipboard gets the marked-up version so it never holds a stale original.
  func finishMarkup(copy force: Bool = false) {
   guard markup != nil else { return }
@@ -364,6 +397,7 @@ final class GlobalShortcuts {
    select(id)
   }
  }
+ let stack = CaptureStack()
  let globalShortcuts = GlobalShortcuts()
  var keyMonitor: Any?
  init() {
@@ -372,9 +406,17 @@ final class GlobalShortcuts {
    if saved.quickMarkup == nil { for mode in ["Area","Window"] where saved.modes[mode]?.destination == "Thumbnail" { saved.modes[mode]?.destination = "Markup" }; saved.quickMarkup = true }
    workflow = saved
   }
-  if let data = UserDefaults.standard.data(forKey: "captureShortcuts"), let saved = try? JSONDecoder().decode([String: CaptureShortcut].self, from: data), Set(saved.keys).isSuperset(of: CaptureShortcut.defaults.keys), Set(saved.keys).isSubset(of: CaptureShortcut.actions) { shortcuts = saved }
+  let preferences = UserDefaults.standard
+  if let data = preferences.data(forKey:"captureShortcuts"), let saved = try? JSONDecoder().decode([String:CaptureShortcut].self,from:data) {
+   shortcuts = CaptureShortcut.restored(saved,legacy:preferences.integer(forKey:"shortcutVersion") < 2)
+  }
  }
- func persistShortcuts() { if let data = try? JSONEncoder().encode(shortcuts) { UserDefaults.standard.set(data, forKey: "captureShortcuts") } }
+ func persistShortcuts() {
+  if let data = try? JSONEncoder().encode(shortcuts) {
+   UserDefaults.standard.set(data,forKey:"captureShortcuts")
+   UserDefaults.standard.set(2,forKey:"shortcutVersion")
+  }
+ }
  func updateShortcuts(_ proposed: [String: CaptureShortcut]) -> Bool {
   let failed = globalShortcuts.register(proposed)
   guard failed.isEmpty else {
@@ -386,6 +428,8 @@ final class GlobalShortcuts {
  }
  func perform(_ action: String) {
   switch action {
+  case "PasteStack": pasteStack()
+  case "PickCaptures": openStack(recent:true)
   case "MenuBar": if MenuBarManager.available { MenuBarManager.shared.toggle() }
   case "FindItem": MenuBarFinder.shared.toggle()
   default: capture(action)
@@ -409,8 +453,8 @@ final class GlobalShortcuts {
    let flags = event.modifierFlags.intersection([.command,.shift,.option,.control])
    if let action = self.recording {
     if event.keyCode == 53 { self.recording = nil; return nil }
-    // A shortcut without a default can be removed again with Delete.
-    if event.keyCode == 51, flags.isEmpty, CaptureShortcut.defaults[action] == nil {
+    // Only the three capture shortcuts are required.
+    if event.keyCode == 51, flags.isEmpty, !CaptureShortcut.required.contains(action) {
      var proposed = self.shortcuts; proposed[action] = nil
      if self.updateShortcuts(proposed) { self.recording = nil; self.shortcutMessage = "Shortcut removed." }; return nil
     }
@@ -424,7 +468,11 @@ final class GlobalShortcuts {
     var proposed = self.shortcuts; proposed[action] = candidate
     if self.updateShortcuts(proposed) { self.recording = nil; self.shortcutMessage = "Shortcut saved. Works in every app." }; return nil
    }
-   if self.settingsFocused { return event }
+   if self.settingsFocused || self.stack.panel != nil { return event }
+   if flags == .shift, (event.keyCode == 36 || event.keyCode == 76), self.markup != nil,
+      NSApp.keyWindow === self.markup, !(self.markup?.firstResponder is NSTextView) {
+    self.addMarkupToStack(); return nil
+   }
    if self.section == "History", let window = NSApp.keyWindow, window === self.editorWindow, !(window.firstResponder is NSTextView) {
     if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "a" { self.selectAllCaptures(); return nil }
     if flags.isEmpty, event.keyCode == 53, !self.captureSelection.isEmpty { self.clearCaptureSelection(); return nil }
@@ -457,6 +505,7 @@ final class GlobalShortcuts {
   finishNote()
   thumbnails[id] = nil
   if autoCopiedShot == id { autoCopiedShot = nil }
+  stack.remove(id)
   shots.removeAll { $0.id == id }
   pruneCaptureSelection()
   deleteFromHistory(id)
@@ -503,6 +552,7 @@ final class GlobalShortcuts {
  }
  func capture(_ mode: String) {
   guard !capturing, screenRecordingAllowed() else { return }; capturing = true
+  stack.close(); stack.dismissNotice()
   let preferences = workflow.modes[mode] ?? CapturePreferences()
   settingsMode = mode
   let wasActive = NSApp.isActive
@@ -512,7 +562,7 @@ final class GlobalShortcuts {
   status = preferences.delay > 0 ? "Capturing \(mode.lowercased()) in \(preferences.delay) seconds…" : "Preparing \(mode.lowercased()) capture…"
   let windows = NSApp.windows.filter { $0.isVisible }; windows.forEach {$0.orderOut(nil)}
   // What happens to the picture is the same however it was taken. An area capture reports the display it was made on.
-  let deliver: (NSImage?, NSScreen?, String?) -> Void = { captured, display, failure in
+  let deliver: (NSImage?, NSScreen?, String?, AreaCrop?) -> Void = { captured, display, failure, area in
    let screen = display ?? screen
    self.capturing = false
    if let image = captured {
@@ -525,7 +575,7 @@ final class GlobalShortcuts {
     if preferences.destination == "Editor", let id = self.selected { self.showEditor(id) }
     else if preferences.destination == "Markup", let id = self.selected {
      // When finished, hand focus back to wherever you were: the Snapline windows you had open, or the app you were in.
-     self.showMarkup(id,screen:screen,autoCopy:preferences.copyAutomatically,restore:{ [weak self] in
+     self.showMarkup(id,screen:screen,autoCopy:preferences.copyAutomatically,area:area,restore:{ [weak self] in
       if wasActive { windows.forEach { $0.orderFront(nil) }; self?.editorWindow?.makeKeyAndOrderFront(nil) } else { NSApp.deactivate(); previousApp?.activate(options:[]) }
      })
     }
@@ -555,17 +605,17 @@ final class GlobalShortcuts {
     catch { failure = error.localizedDescription }
     DispatchQueue.main.async {
      defer { try? FileManager.default.removeItem(at: temp) }
-     deliver(failure == nil ? NSImage(contentsOf: temp) : nil, nil, failure)
+     deliver(failure == nil ? NSImage(contentsOf: temp) : nil, nil, failure, nil)
     }
    }
   }
   DispatchQueue.main.asyncAfter(deadline: .now() + Double(preferences.delay) + 0.4) {
    // Area freezes the screen and uses Snapline's own crosshair and loupe (AreaSelection.swift).
    guard mode == "Area", #available(macOS 14.0, *) else { system(); return }
-   AreaSelection.begin(includeCursor: preferences.includeCursor) { outcome in
+   AreaSelection.begin(includeCursor: preferences.includeCursor, quickMarkup: preferences.destination == "Markup") { outcome in
     switch outcome {
-    case .captured(let image, let display): deliver(image, display, nil)
-    case .cancelled: deliver(nil, nil, "Capture cancelled")
+    case .captured(let image, let display, let area): deliver(image, display, nil, area)
+    case .cancelled: deliver(nil, nil, "Capture cancelled", nil)
     case .unavailable: system()
     }
    }
@@ -768,7 +818,7 @@ final class GlobalShortcuts {
  }
  // Each export owns a freshly drawn bitmap. Only the encoder accesses it after submission.
  private struct ExportBitmap: @unchecked Sendable { let value: NSBitmapImageRep }
- private var clipboardRequest = UUID()
+ var clipboardRequest = UUID()
  private let exportQueue = DispatchQueue(label:"Snapline PNG",qos:.userInitiated)
  private func encode<T>(_ image: NSImage, deliver: @escaping (Data) throws -> T, completion: @escaping (Result<T, Error>) -> Void) {
   guard let bitmap = image.representations.first as? NSBitmapImageRep else {
@@ -1075,9 +1125,23 @@ struct ContentView: View {
    NSColor.white.setFill();NSBezierPath(roundedRect:NSRect(x:90,y:90,width:820,height:220),xRadius:18,yRadius:18).fill();demo.unlockFocus();s.add(demo,name:"Example capture")
    let red = NSColor(markRed), blue = NSColor(swatches[4].1)
    s.commit([Mark(tool:"rectangle",start:CGPoint(x:0.07,y:0.23),end:CGPoint(x:0.84,y:0.39),tint:blue,width:4),Mark(tool:"arrow.up.right",start:CGPoint(x:0.5,y:0.72),end:CGPoint(x:0.35,y:0.43),tint:red,width:5),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.62),end:CGPoint(x:0.14,y:0.62),text:"1",tint:red,note:"Note goes here"),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.74),end:CGPoint(x:0.14,y:0.74),text:"2",tint:red),Mark(tool:"pencil",start:CGPoint(x:0.62,y:0.6),end:CGPoint(x:0.62,y:0.6),points:[CGPoint(x:0.62,y:0.6),CGPoint(x:0.7,y:0.56),CGPoint(x:0.78,y:0.6),CGPoint(x:0.8,y:0.7),CGPoint(x:0.74,y:0.78),CGPoint(x:0.64,y:0.78),CGPoint(x:0.59,y:0.7),CGPoint(x:0.63,y:0.61)],tint:red,width:4)])
-   if CommandLine.arguments.contains("--markup"), let id = s.selected { s.showMarkup(id,screen:nil,autoCopy:false,restore:nil) }
+   if CommandLine.arguments.contains("--markup"), let id = s.selected {
+    var area: AreaCrop?
+    if CommandLine.arguments.contains("--area"), let pixels = demo.cgImage(forProposedRect:nil,context:nil,hints:nil) {
+     let bounds = CGRect(origin:.zero,size:demo.size)
+     area = AreaCrop(source:pixels,bounds:bounds,edges:[],rect:bounds)
+    }
+    s.showMarkup(id,screen:nil,autoCopy:false,area:area,restore:nil)
+   }
    if CommandLine.arguments.contains("--thumbnail"), let shot = s.shots.first { s.showPreview(shot,screen:nil,copied:true) }
    if CommandLine.arguments.contains("--selection") { AreaSelection.demo(demo,hover:CommandLine.arguments.contains("--hover")) }
+   if CommandLine.arguments.contains("--stack") {
+    if let id = s.selected { s.stack.add(id) }
+    s.add(demo,name:"Second capture")
+    if let id = s.selected { s.stack.add(id) }
+    s.add(demo,name:"Third capture")
+    s.openStack(recent:true)
+   }
    if CommandLine.arguments.contains("--finder") { MenuBarFinder.shared.open() }
    if CommandLine.arguments.contains("--bar") { MenuBarShelf.shared.open(all:CommandLine.arguments.contains("--all")) }
   }; if CommandLine.arguments.contains("--history") { s.section = "History" }; if CommandLine.arguments.contains("--settings") { s.showSettings(CommandLine.arguments.firstIndex(of:"--tab").flatMap { CommandLine.arguments.dropFirst($0+1).first }.flatMap(SettingsTab.init)) }; if CommandLine.arguments.contains("--self-test") { selfTest() }; screenshotIfNeeded()  }
@@ -1197,6 +1261,7 @@ struct ContentView: View {
      if !shown.isEmpty {
       if !s.captureSelection.isEmpty {
        Text("\(s.captureSelection.count) selected").monospacedDigit().foregroundStyle(.secondary)
+       Button("Add to Stack") { s.addSelectionToStack() }
        Button("Clear Selection") { s.clearCaptureSelection() }
       }
       if s.captureSelection.count < shown.count {
@@ -1686,7 +1751,13 @@ struct QuickMarkupView: View {
   VStack(spacing:16) {
    header
    // Never larger than the capture itself, so a small selection stays crisp instead of being blown up.
-   MarkupCanvas(s:s).frame(maxWidth:natural.width,maxHeight:natural.height).frame(maxWidth:.infinity,maxHeight:.infinity)
+   Group {
+    if let area = s.markupArea {
+     AreaMarkupCanvas(s:s,area:area,canvas:natural)
+    } else {
+     MarkupCanvas(s:s).frame(maxWidth:natural.width,maxHeight:natural.height)
+    }
+   }.frame(maxWidth:.infinity,maxHeight:.infinity)
    ToolDock(s:s) { trailing }
   }
   .padding(.horizontal,48).padding(.top,44).padding(.bottom,36)
@@ -1703,8 +1774,10 @@ struct QuickMarkupView: View {
  }
  var header: some View {
   HStack(spacing:8) {
-   Text("Markup").fontWeight(.semibold)
+   Image(systemName:s.markupArea == nil ? "pencil.tip" : "crop").foregroundStyle(.secondary)
    if let shot = s.shots.first(where:{$0.id == s.selected}) { Text(verbatim:"\(Int(shot.size.width)) × \(Int(shot.size.height))").monospacedDigit().foregroundStyle(.secondary) }
+   if s.markupArea != nil { Text("Drag edges to resize") }
+   Divider().frame(height:13).padding(.horizontal,3)
    if let t = tools.first(where:{$0.icon == s.tool}) { Text(t.hint).foregroundStyle(.secondary).lineLimit(1) }
   }
   .font(.system(size:12)).padding(.horizontal,14).frame(height:28).background(.regularMaterial,in:Capsule()).overlay(Capsule().strokeBorder(hairline,lineWidth:0.5))
@@ -1718,6 +1791,7 @@ struct QuickMarkupView: View {
    .popover(isPresented:$styleOpen,arrowEdge:.top) { stylePanel }
   DockDivider()
   DockButton(icon:"square.and.arrow.down",title:"Save… (⌘S)") { s.saveFromMarkup() }
+  DockButton(icon:"square.stack.3d.up",title:"Add to Capture Stack (⇧Return)") { s.addMarkupToStack() }
   DockButton(icon:"macwindow",title:"Open in Editor") { s.editFromMarkup() }
   // The default action sits rightmost, as in any dialog: Return copies, Escape is Done.
   Button("Done") { s.finishMarkup() }
@@ -1834,7 +1908,7 @@ extension ContentView {
  s.select(first); check(s.marks.count == 1)
  s.remove(first); check(s.shots.count == 1 && s.image != nil)
  s.remove(s.selected!); check(s.image == nil && s.marks.isEmpty && s.redoMarks.isEmpty)
- check(Set(s.shortcuts.values.map { "\($0.code)-\($0.modifiers)" }).count == s.shortcuts.count && Set(CaptureShortcut.defaults.keys).isSubset(of: s.shortcuts.keys))
+ check(Set(s.shortcuts.values.map { "\($0.code)-\($0.modifiers)" }).count == s.shortcuts.count && Set(CaptureShortcut.required).isSubset(of: s.shortcuts.keys))
  s.add(image,name:"Editing checks")
  let rect = Mark(tool:"rectangle",start:CGPoint(x:0.1,y:0.1),end:CGPoint(x:0.7,y:0.7),tint:.systemRed,width:8)
  s.commit([rect]); s.selectedMark = rect.id; s.lineWidth = 12; check(s.marks[0].width == 12)
@@ -2006,7 +2080,7 @@ extension ContentView {
  check(newerPreferences?.show == .automatic && newerPreferences?.hover == true && chosenPreferences?.show == .shelf)
  // Icon spacing: the three choices map to the system values and back; anything else on the Mac counts as custom.
  check(MenuBarSpacing.matching(spacing:nil,padding:nil) == .standard && MenuBarSpacing.matching(spacing:10,padding:6) == .small && MenuBarSpacing.matching(spacing:6,padding:4) == .tiny && MenuBarSpacing.matching(spacing:12,padding:8) == nil)
- check(CaptureShortcut.defaults["MenuBar"] == nil && CaptureShortcut.defaults["FindItem"] == nil && CaptureShortcut.actions.count == 5 && CaptureShortcut.title("Fullscreen") == "Capture Screen")
+ check(CaptureShortcut.defaults["MenuBar"] == nil && CaptureShortcut.defaults["FindItem"] == nil && CaptureShortcut.actions.count == 7 && CaptureShortcut.title("Fullscreen") == "Capture Screen")
  // The finder: which side of the dividers an item is on, and what it is called.
  let spot = CGRect(x:-3700,y:0,width:40,height:24)
  check(MenuBarScanner.place(spot,divider:-3460,alwaysHidden:nil) == .hidden && MenuBarScanner.place(spot,divider:-3460,alwaysHidden:-3600) == .alwaysHidden && MenuBarScanner.place(CGRect(x:1700,y:0,width:30,height:24),divider:1500,alwaysHidden:1300) == .visible && MenuBarScanner.place(spot,divider:nil,alwaysHidden:nil) == .visible)
@@ -2048,6 +2122,25 @@ extension ContentView {
   let move = AreaAdjustment(resized,at:CGPoint(x:200,y:200))!
   check(move.updated(at:CGPoint(x:790,y:0),in:display,edges:stack).0 == CGRect(x:350,y:0,width:450,height:300))
   check(AreaAdjustment(resized,at:CGPoint(x:60,y:120)) == nil)
+ }
+ // Resize an annotated Retina crop, including its undo/redo history, and expand back.
+ do {
+  let source = CGContext(data:nil,width:800,height:600,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+  let small = CGRect(x:50,y:60,width:200,height:100), large = CGRect(x:0,y:30,width:320,height:200)
+  let area = AreaCrop(source:source,bounds:CGRect(x:0,y:0,width:400,height:300),edges:[],rect:small)
+  let test = Studio()
+  test.add(area.image(in:small)!,name:"Area")
+  test.markupArea = area
+  let center = CGPoint(x:0.5,y:0.5)
+  let ink = Mark(tool:"pencil",start:.zero,end:center,points:[.zero,center])
+  test.commit([ink]); test.commit([ink,counter]); test.undo()
+  test.resizeMarkupArea(large)
+  check(test.image?.size == large.size && test.image?.representations.first?.pixelsWide == 640)
+  check(test.marks[0].end == CGPoint(x:150.0/320,y:120.0/200) && test.marks[0].points.last == test.marks[0].end)
+  test.redo(); check(test.marks.count == 2 && test.marks[0].end.x == 150.0/320)
+  test.undo(); test.resizeMarkupArea(small)
+  check(test.marks == [ink] && test.shots.count == 1)
+  test.dismissMarkup(); check(test.markupArea == nil)
  }
  // The color under the pointer reads the same from BGRA bytes (what ScreenCaptureKit returns), RGBA bytes, and by drawing.
  for info in [CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue, CGImageAlphaInfo.premultipliedLast.rawValue] {
@@ -2124,6 +2217,47 @@ extension ContentView {
    s.shots.removeAll { $0.id == open.id || $0.id == stored.id }
   } else { check(false) }
  } else { check(false) }
+ // Use a private board so stack tests never paste into another application.
+ do {
+  let model = CaptureStack(), one = UUID(), two = UUID()
+  model.add(one); model.add(two); model.add(one)
+  check(model.ids == [one,two])
+  model.move(one,by:-1); model.move(two,by:-1)
+  check(model.ids == [two,one])
+  model.notes[two] = "Move this"
+  model.toggle(two); check(model.ids == [one] && model.notes.isEmpty)
+  model.add(two); model.notes[one] = "Sent"; model.notes[two] = "Next"
+  model.pasted([one],instructions:nil)
+  check(model.ids == [two] && model.notes == [two:"Next"])
+  model.pasted([two],instructions:nil)
+  check(model.ids.isEmpty && model.notes.isEmpty)
+  model.clear(); check(model.ids.isEmpty)
+  var legacy = CaptureShortcut.defaults.filter { CaptureShortcut.required.contains($0.key) }
+  check(CaptureShortcut.restored(legacy,legacy:true) == CaptureShortcut.defaults)
+  check(CaptureShortcut.restored(legacy,legacy:false) == legacy)
+  legacy["Area"] = CaptureShortcut.defaults["PasteStack"]
+  check(CaptureShortcut.restored(legacy,legacy:true)["PasteStack"] == nil)
+  var note = counter; note.text = "3"; note.note = "Align the title"
+  let prompt = StackOutput.prompt([("First",[note],"Keep icons"),("Second",[],"Match colors")])
+  check(prompt == "Image 1 — First\nKeep icons\n3. Align the title\n\nImage 2 — Second\nMatch colors")
+  let output = StackOutput.combined([redacted,base])
+  check(output != nil && output!.size.height > redacted.size.height && StackOutput.combined([]) == nil)
+  let board = NSPasteboard.withUniqueName()
+  defer { board.releaseGlobally() }
+  let payload = [Studio.pngData(redacted)!,Studio.pngData(base)!]
+  let files = try StackPaste.write(payload,to:board)
+  check(board.pasteboardItems?.compactMap { $0.data(forType:.png) } == payload)
+  check(board.pasteboardItems?.compactMap { $0.string(forType:.fileURL) } == files.map { $0.url.absoluteString })
+  check(files.compactMap { try? Data(contentsOf:$0.url) } == payload)
+  check((try? StackPaste.write([],to:board)) == nil && board.pasteboardItems?.count == 2)
+  let studio = Studio()
+  studio.add(base,name:"First"); let original = studio.selected!
+  studio.stack.add(original); studio.commit([Mark(tool:"drop.halffull",start:.zero,end:CGPoint(x:1,y:1))])
+  studio.add(base,name:"Second"); studio.stack.add(studio.selected!)
+  check(studio.stackShots.map(\.name) == ["First","Second"] && studio.stackShots.first?.marks.count == 1)
+  studio.remove(original); check(studio.stack.ids == [studio.selected!])
+  studio.clearHistory(); check(studio.stack.ids.isEmpty)
+ } catch { print(error); check(false) }
  Shot.clearImageCaches(); try? dragStore.clear()
  guard failures == 0 else { DragExport.cleanUp(); fflush(stdout); exit(1) }
  print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, spotlight, counter notes, default capture flow, ordered PNG clipboard and byte-identical preview tiles, stored and in-memory previews")
@@ -2133,6 +2267,7 @@ extension ContentView {
  print("PASS: items left out for lack of room, items matched to windows, room needed, contents and size of the bar")
  print("PASS: drag export filename, file URL and PNG payloads, per-capture flattening, and stored captures flattened from disk")
  print("PASS: gallery selection, filtered selection, batch PNG flattening, filename collisions, and partial export recovery")
+ print("PASS: capture stack ordering, shortcut migration, history cleanup, combined images, instructions and multi-item clipboard")
  print("PASS: area selection snapping to visible window edges, Retina crops, color under the pointer")
  NSApp.terminate(nil)
  }
@@ -2141,7 +2276,8 @@ extension ContentView {
   guard let idx = args.firstIndex(of:"--screenshot"), args.count > idx+1 else { return }
   DispatchQueue.main.asyncAfter(deadline:.now()+2.5) {
    let selection: NSWindow? = AreaSelection.current?.windows.first
-   guard let first = selection ?? MenuBarFinder.shared.panel ?? MenuBarShelf.shared.panel ?? SettingsWindow.shared.visibleWindow ?? Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
+   let floating: NSWindow? = selection ?? Studio.shared.stack.panel ?? MenuBarFinder.shared.panel ?? MenuBarShelf.shared.panel
+   guard let first = floating ?? SettingsWindow.shared.visibleWindow ?? Studio.shared.markup ?? Studio.shared.preview ?? Studio.shared.editorWindow else { NSApp.terminate(nil); return }
    let target = first.attachedSheet ?? first
    // The frame view rather than the content view, so the title bar and toolbar are part of the picture.
    guard let view = target.contentView?.superview ?? target.contentView, let rep = view.bitmapImageRepForCachingDisplay(in:view.bounds) else { NSApp.terminate(nil); return }
@@ -2177,7 +2313,7 @@ extension NSToolbarItem.Identifier {
   let studio = Studio.shared
   guard let store = studio.historyStore else { return .terminateNow }
   studio.finishNote()
-  studio.flushHistory()
+  studio.flushHistory(includingActiveArea:true)
   store.queue.async {
    DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate:true) }
   }
@@ -2353,6 +2489,24 @@ extension NSToolbarItem.Identifier {
    menu.addItem(item)
   }
   menu.addItem(.separator())
+  let count = studio.stack.ids.count
+  let stackItem = NSMenuItem(title:"Capture Stack (\(count))…",action:#selector(showStack),keyEquivalent:"")
+  stackItem.target = self; menu.addItem(stackItem)
+  for action in ["PickCaptures","PasteStack"] {
+   let item = NSMenuItem(title:CaptureShortcut.title(action),action:#selector(captureFromMenu(_:)),keyEquivalent:"")
+   item.target = self; item.representedObject = action
+   if let shortcut = studio.shortcuts[action] { item.keyEquivalent = shortcut.key; item.keyEquivalentModifierMask = shortcut.flags }
+   menu.addItem(item)
+  }
+  if count > 0 || studio.stack.pendingInstructions != nil {
+   let instructions = NSMenuItem(title:count == 0 ? "Copy Last Instructions" : "Copy Stack Instructions",action:#selector(copyInstructions),keyEquivalent:"")
+   instructions.target = self; menu.addItem(instructions)
+  }
+  if count > 0 {
+   let clear = NSMenuItem(title:"Clear Stack",action:#selector(clearStack),keyEquivalent:"")
+   clear.target = self; menu.addItem(clear)
+  }
+  menu.addItem(.separator())
   let bar = MenuBarManager.shared
   if MenuBarManager.available, bar.preferences.enabled {
    let item = NSMenuItem(title:bar.isHidden ? "Show Hidden Menu Bar Items" : "Hide Menu Bar Items",action:#selector(toggleMenuBarItems),keyEquivalent:"")
@@ -2369,7 +2523,10 @@ extension NSToolbarItem.Identifier {
   menu.addItem(.separator())
   menu.addItem(withTitle:"Quit Snapline",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
  }
- @objc private func captureFromMenu(_ sender: NSMenuItem) { if let mode = sender.representedObject as? String { Studio.shared.capture(mode) } }
+ @objc private func captureFromMenu(_ sender: NSMenuItem) { if let mode = sender.representedObject as? String { Studio.shared.perform(mode) } }
+ @objc private func showStack() { Studio.shared.openStack(recent:false) }
+ @objc private func clearStack() { Studio.shared.stack.clear() }
+ @objc private func copyInstructions() { Studio.shared.copyStackInstructions() }
  @objc private func toggleMenuBarItems() { MenuBarManager.shared.toggle() }
  @objc private func findMenuBarItem() { MenuBarFinder.shared.open() }
  @objc private func openWorkspace() { showWorkspace() }

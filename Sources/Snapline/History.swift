@@ -163,12 +163,16 @@ extension Studio {
   DispatchQueue.main.asyncAfter(deadline:.now() + 0.45,execute:work)
  }
 
- func flushHistory() {
+ func flushHistory(includingActiveArea: Bool = false) {
   historyDebounce?.cancel()
   historyDebounce = nil
   guard let historyStore, !historyPending.isEmpty else { return }
-  let updates = historyPending.values.map { (HistoryRecord($0), HistoryOriginal($0.original)) }
-  historyPending.removeAll()
+  // Area crops are editable until Quick Markup closes. Only the final crop
+  // belongs on disk, never the surrounding frozen display or an interim crop.
+  let editing = !includingActiveArea && markupArea != nil ? selected : nil
+  let updates = historyPending.values.filter { $0.id != editing }.map { (HistoryRecord($0), HistoryOriginal($0.original)) }
+  historyPending = historyPending.filter { $0.key == editing }
+  guard !updates.isEmpty else { return }
   historyStore.queue.async {
    for (record, original) in updates {
     do {
@@ -198,6 +202,7 @@ extension Studio {
  }
 
  func clearHistory() {
+  stack.close(); stack.clear(); clipboardRequest = UUID()
   historyRevision += 1
   historyDebounce?.cancel()
   historyPending.removeAll()

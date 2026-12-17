@@ -29,13 +29,17 @@ Look for the viewfinder in the menu bar. Allow **Screen Recording** in System Se
 
 | Capture | Default shortcut | What happens next |
 | --- | --- | --- |
-| Area | ⇧⌘2 | Drag to select a region, press Return, then annotate it in Quick Markup. |
+| Area | ⇧⌘2 | Drag to select a region. Release to start drawing in Quick Markup. |
 | Window | ⇧⌘3 | Pick a window to open it in Quick Markup. |
 | Screen | ⇧⌘4 | Capture the main display and show a floating thumbnail. |
 
 macOS also uses ⇧⌘3 and ⇧⌘4. If a shortcut is unavailable, choose another in **Settings → Shortcuts**. Each mode has its own timer, pointer, clipboard and destination settings.
 
-On macOS 14 and later, Area freezes all displays and snaps to window edges. Hold Command for free placement, Space to move the selection, Shift for a square or Option to draw from the center. Release to adjust the box. Drag an edge or corner to resize, drag inside to move, or drag outside to start over. Click inside or press Return to capture. To skip adjustment, hold Control as you release the drag. Escape cancels.
+On macOS 14 and later, Area freezes all displays and snaps to window edges. Hold Command for free placement, Space to move the selection, Shift for a square or Option to draw from the center. Escape cancels the selection.
+
+With **Quick Markup**, release the mouse to start editing immediately. Drag a grip just outside any edge or corner to resize the crop. Expanding reveals more of the frozen screen, and marks stay anchored to the same pixels. The surrounding screen is available only while Quick Markup is open.
+
+Other Area destinations let you adjust the box before capture. Click inside or press Return to confirm, or hold Control on release to skip adjustment.
 
 Snapline falls back to the system crosshair on macOS 13 or if it can't freeze the display.
 
@@ -60,13 +64,27 @@ Snapline falls back to the system crosshair on macOS 13 or if it can't freeze th
 
 </details>
 
+## Paste several captures on macOS
+
+In Quick Markup, press **⇧Return** to add the current capture to the stack and close. You can also select images in All Captures and choose **Add to Stack**.
+
+1. Focus a chat composer or another destination.
+2. Press **⌥⌘V** to paste the stack. If it’s empty, the picker opens. Use **⇧⌘V** to open the picker directly.
+3. In the picker, click thumbnails in the order you want. Switch to **Stack** to reorder or remove images. Press Return to use the selection.
+
+**Separate Images** puts each flattened PNG on its own clipboard item. Some apps accept only the first image. Choose **Combined Image** to paste one numbered contact sheet instead. **Agent Feedback** adds instructions for each image, including numbered notes, in a second paste when the same field stays focused. Snapline never presses Send.
+
+Automatic paste requires Accessibility access in **Settings → General**. Without it, Snapline copies the images for you to paste with ⌘V. For the text, use **Copy Stack Instructions** from the menu bar after pasting the images.
+
+Automatic paste clears the pasted captures from the stack and keeps your format. Copying alone leaves the selection available for manual paste. It uses the latest edits, and deleting a capture also removes it from the stack. Clearing the stack leaves history intact. Change either global shortcut under **Settings → Shortcuts**, or click its shortcut and press Delete to release it for other apps.
+
 ## Privacy and history
 
 **Automatic copy is on by default.** The original can reach the clipboard before you add a redaction. For sensitive captures, turn off automatic copying in the capture mode first. Use **Redact** for a solid cover, then copy or export the finished image. Blur and pixelation can leave information readable.
 
 PNG exports flatten the annotations. Snapline keeps the **original** and editable marks separately in `~/Library/Application Support/Snapline/History` for seven days by default. In **Settings → General**, choose Until Quit for in-memory history, change retention, or clear stored captures. Clearing history leaves exported files and clipboard contents alone.
 
-The optional **Find a Menu Bar Item** command needs Accessibility access. Menu bar spacing changes apply across apps. Hiding menu bar icons is currently disabled.
+Automatic stack pasting and **Find a Menu Bar Item** use Accessibility access. Stack pasting creates temporary flattened PNG files for apps that accept file URLs. Keep Snapline open until the destination reads them. Menu bar spacing changes apply across apps. Hiding menu bar icons is currently disabled.
 
 ## Development
 
@@ -76,7 +94,7 @@ Run the built-in checks from a logged-in macOS desktop.
 .build/debug/Snapline --self-test
 ```
 
-The checks cover annotation edits, rendering, redaction, clipboard ordering, history recovery and drag exports. Use `--bench` to measure rendering on a synthetic 5120 × 2880 capture. See the [interface notes](DESIGN.md) for demo screenshots and layout details.
+The checks cover annotation edits, rendering, redaction, clipboard ordering, history recovery and drag exports. Preview the stack with `--demo --stack --screenshot /tmp/stack.png`. Use `--bench` to measure rendering on a synthetic 5120 × 2880 capture. See the [interface notes](DESIGN.md) for demo screenshots and layout details.
 
 To build a local app bundle, run `bash scripts/release.sh`. It tests the optimized app and writes a ZIP, DMG and SHA-256 checksums for the build machine's architecture to `dist/`. The app is ad-hoc signed and has not been notarized.
 

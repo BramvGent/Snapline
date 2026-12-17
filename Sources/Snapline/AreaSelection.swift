@@ -10,7 +10,7 @@ import ScreenCaptureKit
 // comes within a few points of a visible window edge or the bottom of the menu bar snaps to it, and both light up in the
 // accent color. macOS 13 has no single-frame ScreenCaptureKit call, so there Area keeps the system crosshair.
 @MainActor final class AreaSelection {
- enum Outcome { case captured(NSImage, NSScreen), cancelled, unavailable }
+ enum Outcome { case captured(NSImage, NSScreen, AreaCrop), cancelled, unavailable }
  struct Frame { var screen: NSScreen; var shown: CGImage; var source: CGImage }
  // `vertical` is the visible run (bottom to top) of the edge that x snapped to; `horizontal` the run of the edge y snapped to.
  struct Snap: Equatable { var point: CGPoint; var vertical: ClosedRange<CGFloat>? = nil; var horizontal: ClosedRange<CGFloat>? = nil }
@@ -23,11 +23,12 @@ import ScreenCaptureKit
  private var cursorHidden = false
  // The --screenshot demo holds still, whatever the real pointer does.
  private(set) var still = false
+ private(set) var quickMarkup = false
 
  @available(macOS 14.0, *)
- static func begin(includeCursor: Bool, completion: @escaping (Outcome) -> Void) {
+ static func begin(includeCursor: Bool, quickMarkup: Bool, completion: @escaping (Outcome) -> Void) {
   guard current == nil else { completion(.cancelled); return }
-  let selection = AreaSelection(); current = selection; selection.completion = completion
+  let selection = AreaSelection(); current = selection; selection.completion = completion; selection.quickMarkup = quickMarkup
   Task { @MainActor in
    let edges = windowFrames()
    guard let frames = await freeze(includeCursor: includeCursor) else { current = nil; completion(.unavailable); return }
@@ -186,14 +187,9 @@ import ScreenCaptureKit
  func flagsChanged(_ event: NSEvent) { active?.setFlags(event.modifierFlags) }
 
  func finish(_ view: SelectionView, _ rect: CGRect) {
-  let pixels = AreaSelection.pixelRect(rect, in: view.bounds.size, pixels: CGSize(width: view.source.width, height: view.source.height))
-  guard let crop = view.source.cropping(to: pixels) else { cancel(); return }
-  let rep = NSBitmapImageRep(cgImage: crop)
-  // Point size, like the files screencapture writes, so a Retina capture keeps its 144 dpi.
-  rep.size = rect.size
-  let image = NSImage(size: rect.size); image.addRepresentation(rep)
-  let screen = view.screen
-  end(.captured(image, screen))
+  let area = AreaCrop(source:view.source,bounds:view.bounds,edges:view.edges,rect:rect)
+  guard let image = area.image(in:rect) else { cancel(); return }
+  end(.captured(image,view.screen,area))
  }
  func cancel() { end(.cancelled) }
  private func end(_ outcome: Outcome) {
@@ -284,7 +280,7 @@ final class SelectionWindow: NSPanel {
  let screen: NSScreen
  let shown: CGImage
  let source: CGImage
- private let edges: [CGRect]
+ let edges: [CGRect]
  private weak var owner: AreaSelection?
  private let scale: CGFloat
  private var px: CGFloat { 1 / scale }
@@ -394,7 +390,7 @@ final class SelectionWindow: NSPanel {
 
  // A strip of key hints near the bottom of the display, gone after a few seconds or as soon as you start dragging.
  private func buildHint() {
-  let image = AreaStyle.hintImage()
+  let image = AreaStyle.hintImage(quickMarkup:owner?.quickMarkup == true)
   hint.contents = image.layerContents(forContentsScale: scale)
   let floor = screen.visibleFrame.minY - screen.frame.minY
   hint.frame = CGRect(x: ((bounds.width - image.size.width) / 2).rounded(), y: floor + 28, width: image.size.width, height: image.size.height)
@@ -460,7 +456,7 @@ final class SelectionWindow: NSPanel {
  override func mouseUp(with event: NSEvent) {
   guard dragging, owner?.still == false else { return }
   if let rect = selection, rect.width >= 2, rect.height >= 2 {
-   if event.modifierFlags.contains(.control) || (adjustment?.moves == true && !didDrag) {
+   if owner?.quickMarkup == true || event.modifierFlags.contains(.control) || (adjustment?.moves == true && !didDrag) {
     owner?.finish(self, rect); return
    }
    pending = rect; adjustment = nil; anchor = nil; moving = false; pointer = nil
@@ -739,10 +735,11 @@ enum AreaStyle {
   return CGColor(colorSpace: space, components: components)
  }
  // Show the relevant actions before drawing and while adjusting the crop.
- static func hintImage(review: Bool = false) -> NSImage {
-  let items: [(key: String?, label: String)] = review
+ static func hintImage(review: Bool = false, quickMarkup: Bool = false) -> NSImage {
+  var items: [(key: String?, label: String)] = review
    ? [(nil, "Drag edges to resize · Drag inside to move · Click inside to capture"), ("↩", "Capture"), ("esc", "Cancel")]
    : [(nil, "Drag to select"), ("⌃", "Capture on release"), ("Space", "Move"), ("⇧", "Square"), ("⌥", "From Center"), ("⌘", "No Snapping"), ("←→", "Nudge"), ("esc", "Cancel")]
+  if quickMarkup { items[0] = (nil,"Drag to capture"); items.remove(at:1) }
   let labelFont = NSFont.systemFont(ofSize: 12), keyFont = NSFont.systemFont(ofSize: 11, weight: .medium)
   let lead: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor(white: 1, alpha: 0.95)]
   let label: [NSAttributedString.Key: Any] = [.font: labelFont, .foregroundColor: NSColor(white: 1, alpha: 0.7)]

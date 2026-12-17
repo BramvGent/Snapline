@@ -126,13 +126,13 @@ struct SettingsPane: View {
    ForEach(CaptureShortcut.actions.filter { MenuBarManager.available || $0 != "MenuBar" }, id: \.self) { action in
     let title = CaptureShortcut.title(action), on = s.recording == action
     LabeledContent(title) {
-     Button { s.recording = action; s.shortcutMessage = "Press a combination for \(title). Escape cancels." + (CaptureShortcut.defaults[action] == nil ? " Delete removes it." : "") } label: { Text(on ? "Type Shortcut" : s.shortcuts[action]?.label ?? "Record Shortcut").monospacedDigit().frame(minWidth: 96) }
+     Button { s.recording = action; s.shortcutMessage = "Press a combination for \(title). Escape cancels." + (!CaptureShortcut.required.contains(action) ? " Delete removes it." : "") } label: { Text(on ? "Type Shortcut" : s.shortcuts[action]?.label ?? "Record Shortcut").monospacedDigit().frame(minWidth: 96) }
       .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.accentColor, lineWidth: on ? 2 : 0))
     }
    }
   } header: { Text("In Every App") } footer: { footnote("These work even when Snapline is in the background. " + s.shortcutMessage) }
   Section("In the Editor") {
-   ForEach([("Open Image", "⌘O"), ("Paste Image", "⌘V"), ("Save", "⌘S"), ("Undo", "⌘Z"), ("Redo", "⇧⌘Z"), ("Settings", "⌘,")], id: \.0) { label, key in LabeledContent(label) { Shortcut(text: key) } }
+   ForEach([("Open Image", "⌘O"), ("Paste Image", "⌘V"), ("Add to Stack in Quick Markup", "⇧Return"), ("Save", "⌘S"), ("Undo", "⌘Z"), ("Redo", "⇧⌘Z"), ("Settings", "⌘,")], id: \.0) { label, key in LabeledContent(label) { Shortcut(text: key) } }
   }
   Section { Button("Restore Default Shortcuts") { if s.updateShortcuts(CaptureShortcut.defaults) { s.recording = nil; s.shortcutMessage = "Default shortcuts restored." } } }
  }
@@ -178,7 +178,7 @@ struct GeneralSettings: View {
     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
    }
   } header: { Text("Permissions") } footer: {
-   footnote("Screen Recording is needed to capture; after turning it on, quit and reopen Snapline. Accessibility is only needed for Find a Menu Bar Item. Hiding menu bar items needs neither.")
+   footnote("Screen Recording is needed to capture; after turning it on, quit and reopen Snapline. Accessibility enables automatic stack pasting and Find a Menu Bar Item. Without it, you can copy the stack and paste it manually.")
   }
   // Coming back from System Settings is when these change.
   .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
