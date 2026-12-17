@@ -166,7 +166,14 @@ final class GlobalShortcuts {
  var historyRevision = 0
  var historyExpiry: Timer?
  @Published var shots: [Shot] = []
- @Published var selected: UUID?
+ let elements = ElementPicker()
+ @Published var selected: UUID? {
+  didSet {
+   if selected != oldValue && tool == ElementPicker.tool {
+    elements.reset(); tool = "cursorarrow"
+   }
+  }
+ }
  @Published var marks: [Mark] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}), shots[i].marks != marks { shots[i].marks = marks; historyChanged(shots[i]) } } }
  @Published var redoMarks: [[Mark]] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].redo = redoMarks } } }
  @Published var tool = "arrow.up.right"
@@ -275,7 +282,11 @@ final class GlobalShortcuts {
  func chooseTool(_ tool: String) {
   finishNote()
   if tool != self.tool && tool != "cursorarrow" { selectedMark = nil }
+  if self.tool == ElementPicker.tool { elements.reset() }
   self.tool = tool
+  if tool == ElementPicker.tool, let image, let pixels = resources(image).pixels {
+   elements.start(pixels)
+  }
  }
  // The number note or text being typed. Kept here rather than in the canvas, so copying, saving, pinning or switching captures
  // commits what is in the open box instead of leaving it out of the image.
@@ -477,6 +488,9 @@ final class GlobalShortcuts {
     if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "a" { self.selectAllCaptures(); return nil }
     if flags.isEmpty, event.keyCode == 53, !self.captureSelection.isEmpty { self.clearCaptureSelection(); return nil }
    }
+   if self.tool == ElementPicker.tool, self.section == "Workspace", flags.isEmpty || (flags == .shift && event.keyCode == 48),
+      let window = NSApp.keyWindow, window === self.editorWindow || window === self.markup,
+      !(window.firstResponder is NSTextView), self.elementKey(event) { return nil }
    if flags.isEmpty, self.section == "Workspace", self.image != nil, let window = NSApp.keyWindow, window === self.editorWindow || window === self.markup, !(window.firstResponder is NSTextView) {
     if event.keyCode == 51 || event.keyCode == 117 { if self.selectedMark != nil { self.deleteMark(); return nil } }
     else if event.keyCode == 53 { if self.selectedMark != nil { self.selectedMark = nil; return nil } }
@@ -746,13 +760,37 @@ final class GlobalShortcuts {
  case "rectangle.fill": r.fill()
  case "highlighter": m.tint.withAlphaComponent(0.28).setFill(); r.fill()
  case "textformat": (m.text as NSString).draw(at:CGPoint(x:a.x,y:a.y-28),withAttributes:[.font:Studio.textFont(m),.foregroundColor:m.tint])
- case "number.circle": badge(m,center:a,diameter:m.badgeDiameter)
  case "drop.halffull": NSColor.black.setFill(); r.fill()
  // Blur and Pixelate redraw from the undimmed capture, so the part of them outside a spotlight is dimmed again.
  case "aqi.medium", "squareshape.split.3x3": obscure(m,in:r,lift:lift,density:density,source:pixels,cache:cache); dim(r,except:spots,alpha:shade)
  default: break
  }
  }
+ // Sample only the base with privacy effects applied. A later mask must also
+ // update an earlier close-up. Solid masks always win over overlapping effects.
+ let magnifiers = marks.filter { $0.tool == "plus.magnifyingglass" }
+ let masks = marks.filter { $0.tool == "drop.halffull" }
+ if !magnifiers.isEmpty {
+  let privacy = marks.filter { ["aqi.medium","squareshape.split.3x3","drop.halffull","rectangle.fill"].contains($0.tool) }
+  let source = privacy.isEmpty ? im : render(im,marks:privacy)
+  let bounds = CGRect(x:0,y:lift,width:size.width,height:size.height)
+  // Badges can deliberately point into a close-up. Never chase a dragged badge.
+  var avoiding = marks.filter { $0.tool != "number.circle" }.map { mark -> CGRect in
+   let r = MarkGeometry(mark:mark,image:size).bounds
+   return CGRect(x:r.minX,y:bounds.maxY-r.maxY,width:r.width,height:r.height)
+  }
+  for mark in magnifiers {
+   if let inset = Magnifier.draw(source:source,region:area(mark),bounds:bounds,avoiding:avoiding,tint:mark.tint) {
+    avoiding.append(inset)
+   }
+  }
+ }
+ // Keep the badge visible on both the original detail and its enlargement.
+ for mark in marks where mark.tool == "number.circle" {
+  badge(mark,center:place(mark.start),diameter:mark.badgeDiameter)
+ }
+ NSColor.black.setFill()
+ for mask in masks { area(mask).fill() }
  NSGraphicsContext.current?.cgContext.restoreGState()
  if layout.panel > 0 {
  NSColor(calibratedWhite:0.9,alpha:1).setFill(); NSRect(x:size.width,y:0,width:1,height:canvas.height).fill()
@@ -986,6 +1024,7 @@ let swatches: [(String, Color)] = [
 ]
 let tools: [(icon: String, title: String, key: String, hint: String)] = [
  ("cursorarrow","Select","v","Click to select, drag to move, or drag a handle to resize. Delete removes the mark"),
+ ("viewfinder","Find Element","e","Point and click or drag a region. Tab cycles targets. Return locks, then R outlines, M magnifies and N adds a note"),
  ("arrow.up.right","Arrow","a","Drag from the tail to the point"),
  ("rectangle","Rectangle","r","Drag to outline an area"),
  ("circle","Ellipse","o","Drag to circle an area"),
@@ -1125,6 +1164,7 @@ struct ContentView: View {
    NSColor.white.setFill();NSBezierPath(roundedRect:NSRect(x:90,y:90,width:820,height:220),xRadius:18,yRadius:18).fill();demo.unlockFocus();s.add(demo,name:"Example capture")
    let red = NSColor(markRed), blue = NSColor(swatches[4].1)
    s.commit([Mark(tool:"rectangle",start:CGPoint(x:0.07,y:0.23),end:CGPoint(x:0.84,y:0.39),tint:blue,width:4),Mark(tool:"arrow.up.right",start:CGPoint(x:0.5,y:0.72),end:CGPoint(x:0.35,y:0.43),tint:red,width:5),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.62),end:CGPoint(x:0.14,y:0.62),text:"1",tint:red,note:"Note goes here"),Mark(tool:"number.circle",start:CGPoint(x:0.14,y:0.74),end:CGPoint(x:0.14,y:0.74),text:"2",tint:red),Mark(tool:"pencil",start:CGPoint(x:0.62,y:0.6),end:CGPoint(x:0.62,y:0.6),points:[CGPoint(x:0.62,y:0.6),CGPoint(x:0.7,y:0.56),CGPoint(x:0.78,y:0.6),CGPoint(x:0.8,y:0.7),CGPoint(x:0.74,y:0.78),CGPoint(x:0.64,y:0.78),CGPoint(x:0.59,y:0.7),CGPoint(x:0.63,y:0.61)],tint:red,width:4)])
+   if CommandLine.arguments.contains("--elements") { elementDemo(s,magnified:CommandLine.arguments.contains("--magnify")) }
    if CommandLine.arguments.contains("--markup"), let id = s.selected {
     var area: AreaCrop?
     if CommandLine.arguments.contains("--area"), let pixels = demo.cgImage(forProposedRect:nil,context:nil,hints:nil) {
@@ -1359,6 +1399,7 @@ struct ContentView: View {
      .applying(scale)
    }
    let reused: [Tile?] = rects.enumerated().map { id, rect in
+    if live.tool != "number.circle", effective.contains(where:{ $0.tool == "plus.magnifyingglass" }) { return nil }
     if canReuseSpotlight, let prior, spotlightArea(prior).intersection(rect.insetBy(dx:-1,dy:-1)) == spotlightArea(live).intersection(rect.insetBy(dx:-1,dy:-1)) { return previous[id] }
     if canvas == base && !shadeChanged && !dirty.contains(where:{ $0.intersects(rect) }) { return committed[id] }
     return nil
@@ -1560,6 +1601,7 @@ struct MarkupCanvas: View {
  private func begin(at viewPoint: CGPoint, image: CGSize, scale: CGSize) -> Interaction {
   s.finishNote()
   let point = CGPoint(x:viewPoint.x/scale.width,y:viewPoint.y/scale.height)
+  if s.tool == ElementPicker.tool { return .background }
   if s.tool == "cursorarrow", let mark = s.activeMark {
    let geometry = MarkGeometry(mark:mark,image:image)
    let handles = handlePoints(geometry,scale:scale)
@@ -1607,6 +1649,7 @@ struct MarkupCanvas: View {
    guard var mark = draft else { return }
    let point = unitPoint(gesture.location,image:image,scale:scale)
    mark.end = point
+   if mark.tool == "number.circle" { mark.start = point }
    if mark.tool == "pencil", mark.points.last != point { mark.points.append(point) }
    draft = mark
   case .note, .background: break
@@ -1681,10 +1724,18 @@ struct MarkupCanvas: View {
     }.onEnded { gesture in
      end(gesture,image:image.size,scale:CGSize(width:iw/image.size.width,height:ih/image.size.height))
     })
+    .overlay(alignment:.topLeading) {
+     if s.tool == ElementPicker.tool {
+      ElementOverlay(studio:s,picker:s.elements,size:CGSize(width:iw,height:ih))
+     }
+    }
    }.aspectRatio(canvas.width / max(1,canvas.height), contentMode: .fit).overlay(Rectangle().strokeBorder(Color.black.opacity(0.14),lineWidth:0.5)).shadow(color:.black.opacity(0.24),radius:14,y:5)
    .onChange(of:s.editingNote) { id in
     if let id, s.activeMark?.tool == "textformat" { DispatchQueue.main.async { if s.editingNote == id { noteFocused = true } } }
     else { noteFocused = false }
+   }
+   .onChange(of:ObjectIdentifier(image)) { _ in
+    if s.tool == ElementPicker.tool, let pixels = s.resources(image).pixels { s.elements.start(pixels) }
    }
    .onChange(of:s.selected) { _ in interaction = nil; draft = nil }
    .onChange(of:s.tool) { _ in interaction = nil; draft = nil }
@@ -1886,6 +1937,9 @@ extension ContentView {
   if !condition() { failures += 1; print("FAIL: internal check at line \(line)") }
  }
  failures += historySelfTest()
+ check(ElementDetection.selfTest())
+ check(Magnifier.selfTest())
+ check(elementWorkflowTest(s))
  let image = NSImage(size: NSSize(width:100,height:100))
  s.add(image,name:"First"); let first = s.selected!
  s.commit([Mark(tool:"rectangle",start:.zero,end:CGPoint(x:1,y:1))])

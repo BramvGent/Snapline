@@ -64,6 +64,12 @@ Snapline falls back to the system crosshair on macOS 13 or if it can't freeze th
 
 </details>
 
+## Find an element on macOS
+
+In Quick Markup or the editor, press **E** and point at a control or text. Snapline looks for visible edges and text locally. Click to lock the highlighted region. Use Tab or Shift-Tab to cycle nested targets, or drag a box if recognition misses. Arrow keys move between targets and Return locks the preview.
+
+Choose **Outline (R)**, **Note (N)**, **Magnify (M)**, **Spotlight (S)** or **Redact (X)**. Escape clears a locked selection. Magnify links a close-up to the selected region. Use Select to move or resize its source. Large regions may need a smaller selection. Redact covers the detail in the close-up too. The original may already be in history or on the clipboard.
+
 ## Paste several captures on macOS
 
 In Quick Markup, press **⇧Return** to add the current capture to the stack and close. You can also select images in All Captures and choose **Add to Stack**.

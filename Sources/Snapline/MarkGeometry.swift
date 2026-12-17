@@ -54,7 +54,7 @@ import AppKit
    }
    if points.count == 1 || points.allSatisfy({ $0 == first }) { path.addLine(to:first) }
   case "rectangle.fill", "highlighter", "textformat", "number.circle", "drop.halffull", "aqi.medium",
-       "squareshape.split.3x3", "flashlight.on.fill": return nil
+       "squareshape.split.3x3", "flashlight.on.fill", "plus.magnifyingglass": return nil
   default:
    path.move(to:start); path.addLine(to:end)
    if mark.tool != "line.diagonal" {
@@ -175,6 +175,8 @@ extension Array where Element == Mark {
 
  @MainActor func mark(at point: CGPoint, in image: CGSize, tolerance: CGFloat) -> Mark? {
   let frontToBack = reversed()
+  // Badges render above magnifiers and their source regions regardless of creation order.
+  if let badge = frontToBack.first(where: { $0.tool == "number.circle" && MarkGeometry(mark:$0,image:image).contains(point,tolerance:tolerance) }) { return badge }
   if let hit = frontToBack.first(where: { $0.tool != "flashlight.on.fill" && MarkGeometry(mark:$0,image:image).contains(point,tolerance:tolerance) }) { return hit }
   // Spotlights render below all marks. The interior of an empty outline is also draggable.
   return frontToBack.first { mark in
