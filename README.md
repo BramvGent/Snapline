@@ -84,4 +84,4 @@ Optionally, `bash scripts/install.sh` quits and replaces `/Applications/Snapline
 
 ## License
 
-No open-source license has been selected.
+Snapline is licensed under the [MIT License](LICENSE).
