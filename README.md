@@ -6,15 +6,17 @@ Built with SwiftUI and AppKit for macOS 13 and later. Snapline has no third-part
 
 ![Snapline editor showing an arrow, a rectangle and numbered notes alongside an example capture](shots/editor.png)
 
-A native Windows preview is in development. See [Windows release notes](windows/RELEASE_NOTES.md) for capture behavior, settings and platform differences.
+## Download for macOS
 
-To package Windows builds on Windows with the .NET 10 SDK, run `.\scripts\release-windows.ps1` from PowerShell. It creates self-contained x64 and Arm64 ZIPs with SHA-256 checksums in `dist/`. Use `-Architecture x64` or `-Architecture arm64` to package one architecture. The script packages the app without launching it or running tests.
+**[Download Snapline 0.1.0 for Mac](https://github.com/BramvGent/Snapline/releases/download/v0.1.0/Snapline-0.1.0-macOS-universal.dmg)** · [ZIP and checksums](https://github.com/BramvGent/Snapline/releases/tag/v0.1.0)
 
-To check the Windows interface without opening any windows, render a view to a PNG: `Snapline.exe --screenshot shots\editor.png --view editor`. Views are `editor`, `history`, `empty`, `settings` (add `--tab general|capture|shortcuts`), `markup`, `thumbnail`, `overlay`, `overlay-drag`, `overlay-window` and `icons` (the app and tray icons at each size). Add `--dark` or `--light` to choose a theme. Screenshots use demo captures and never read or change your history or settings. `Snapline.exe --make-icon <path>` regenerates `Snapline.ico`.
+The Universal build runs on Apple silicon and Intel Macs with macOS 13 or later. Open the disk image, drag Snapline to Applications and launch it. Look for the viewfinder in the menu bar. Press **⇧⌘2** to capture an area.
+
+This first preview uses an ad-hoc signature and has not been notarized by Apple. macOS may block it on first launch. Read [Apple’s guidance](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac) and the [release notes](RELEASE_NOTES.md) before installing.
 
 ## Run from source
 
-The [0.1.0 preview](RELEASE_NOTES.md) is available as source. On a Mac with Xcode 15 or newer, or equivalent Command Line Tools with Swift 5.9 and the macOS 14 SDK or newer, run the following in Terminal.
+On a Mac with Xcode 15 or newer, or equivalent Command Line Tools with Swift 5.9 and the macOS 14 SDK or newer, run the following in Terminal.
 
 ```sh
 git clone https://github.com/BramvGent/Snapline.git
@@ -135,9 +137,17 @@ Run the built-in checks from a logged-in macOS desktop. They use synthetic captu
 
 The checks cover annotation edits, rendering, redaction, clipboard ordering, history recovery and drag exports. Preview the stack with `--demo --stack --screenshot /tmp/stack.png`. Use `--bench` to measure rendering on a synthetic 5120 × 2880 capture or `--bench --preview-only` for just the initial preview preparation. See the [interface notes](DESIGN.md) for demo screenshots and layout details.
 
-To build a local app bundle, run `bash scripts/release.sh`. It tests the optimized app and writes a ZIP, DMG and SHA-256 checksums for the build machine's architecture to `dist/`. The app is ad-hoc signed and has not been notarized.
+To build a local app bundle, run `bash scripts/release.sh`. It tests the optimized app and writes a ZIP, DMG and SHA-256 checksums for the build machine's architecture to `dist/`. Run `bash scripts/release.sh --universal` to include both arm64 and x86_64 in one app. The script runs the self-tests on the host architecture and verifies the disk image and checksums. The app is ad-hoc signed and has not been notarized.
 
 Optionally, `bash scripts/install.sh` quits and replaces `/Applications/Snapline.app`, signs it with a local Apple Development identity if available, and launches it. Save any pending work first.
+
+## Windows development
+
+A native Windows preview is in development. See [Windows release notes](windows/RELEASE_NOTES.md) for capture behavior, settings and platform differences.
+
+To package Windows builds on Windows with the .NET 10 SDK, run `.\scripts\release-windows.ps1` from PowerShell. It creates self-contained x64 and Arm64 ZIPs with SHA-256 checksums in `dist/`. Use `-Architecture x64` or `-Architecture arm64` to package one architecture. The script packages the app without launching it or running tests.
+
+To check the Windows interface without opening any windows, render a view to a PNG: `Snapline.exe --screenshot shots\editor.png --view editor`. Views are `editor`, `history`, `empty`, `settings` (add `--tab general|capture|shortcuts`), `markup`, `thumbnail`, `overlay`, `overlay-drag`, `overlay-window` and `icons` (the app and tray icons at each size). Add `--dark` or `--light` to choose a theme. Screenshots use demo captures and never read or change your history or settings. `Snapline.exe --make-icon <path>` regenerates `Snapline.ico`.
 
 ## License
 

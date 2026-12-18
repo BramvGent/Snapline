@@ -1,25 +1,26 @@
-# Snapline 0.1.0
+# Snapline 0.1.0 for macOS
 
-First preview release for macOS 13 or later. The packaging script builds for the architecture of the Mac running it.
-
-Capture areas, windows, or the screen from a menu bar app with customizable global shortcuts. Annotate captures with arrows, shapes, text, drawing, highlighters, spotlights, numbered notes, blur, pixelation, and solid redaction. Copy or save flattened PNGs, pin images, extract text with OCR, and browse capture history.
+Capture a screenshot, point to the details that matter and share one PNG. This is Snapline’s first public macOS preview.
 
 ## Install
 
-To build the disk image from source, run `bash scripts/release.sh` in the project directory. Open the disk image and drag Snapline to Applications, then launch Snapline. The viewfinder icon in the menu bar provides capture actions, settings, the editor, and Quit. Closing the editor keeps the app running.
+Choose the **Universal DMG** for Apple silicon and Intel Macs running macOS 13 or later. The ZIP contains the same app. The SHA-256 file covers both downloads.
 
-Allow Screen Recording in System Settings > Privacy & Security when macOS requests it. Snapline also links to this panel from Settings.
+1. Open the DMG and drag Snapline to Applications. If you chose the ZIP, unzip it and move Snapline to Applications.
+2. Launch Snapline and look for the viewfinder in the menu bar. Closing the editor leaves Snapline running.
+3. Press **Shift–Command–2** and drag to capture an area. Allow Screen Recording when prompted, then quit and reopen Snapline if macOS asks.
 
-This preview is ad-hoc signed, not Developer ID signed or notarized. Downloaded copies may require approval in System Settings > Privacy & Security before opening.
+**Signing notice** — This build is ad-hoc signed. It has no Developer ID signature or Apple notarization. macOS may block it on first launch. Review [Apple’s guidance on unverified apps](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac) before deciding whether to open it.
 
-## Before capturing sensitive information
+## Try it out
 
-Automatic copying is on by default. Turn it off in the relevant capture mode before taking a sensitive screenshot. Use solid Redact for private details, then export a flattened PNG. Blur and pixelation can leave details readable.
+- **Quick Markup** opens as you release an area selection. On macOS 14 or later, the screen freezes while you select and you can adjust the crop afterward.
+- **Numbered notes** let you click a detail and type beside the screenshot. Press Tab to switch notes, Shift–Return to add a line and Return to finish the note.
+- **Find Element** lets you outline, magnify or redact a control. You can also draw, highlight, add text and spotlight regions.
+- **All Captures** groups screenshots by day and searches names, notes and screenshot text locally. Select two captures to compare revisions, or combine a stack of captures for sharing.
 
-Snapline keeps original images and editable annotations locally for seven days by default. Change retention or clear history in Settings → General. Until Quit keeps new captures in memory. Clearing history leaves exported PNGs and clipboard contents alone.
+## Privacy and limitations
 
-## Known limitations
-
-- The default Window and Screen shortcuts may conflict with macOS. Change them in Settings → Shortcuts.
-- Area uses the system crosshair on macOS 13 and when ScreenCaptureKit is unavailable.
-- Menu bar icon hiding is disabled. Scrolling capture and automatic updates are unavailable.
+- Ordinary captures keep the original and editable annotations locally for seven days by default. Change retention and view disk usage in Settings → General. Automatic copying is enabled by default.
+- For sensitive material, use **Capture Private Area** on macOS 14 or later. Review solid redactions before copying. Blur and pixelation can leave information readable.
+- On macOS 13, area capture uses the system crosshair. Automatic updates are unavailable.
