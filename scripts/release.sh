@@ -35,6 +35,7 @@ else
   cp "$BIN/Snapline" "$EXECUTABLE"
 fi
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+cp Sources/Snapline/Resources/snapline-upload.ts "$APP/Contents/Resources/snapline-upload.ts"
 cp packaging/Info.plist "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"

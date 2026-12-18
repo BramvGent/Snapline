@@ -7,10 +7,10 @@ import ApplicationServices
 // to open the old sheet still works unchanged.
 
 enum SettingsTab: String, CaseIterable {
- case general, capture, menubar, shortcuts
- static let allCases: [SettingsTab] = [.general,.capture,.shortcuts]
- var title: String { switch self { case .general: return "General"; case .capture: return "Capture"; case .menubar: return "Menu Bar"; case .shortcuts: return "Shortcuts" } }
- var symbol: String { switch self { case .general: return "gearshape"; case .capture: return "camera.viewfinder"; case .menubar: return "menubar.rectangle"; case .shortcuts: return "keyboard" } }
+ case general, capture, menubar, shortcuts, sharing
+ static let allCases: [SettingsTab] = [.general,.capture,.shortcuts,.sharing]
+ var title: String { switch self { case .general: return "General"; case .capture: return "Capture"; case .menubar: return "Menu Bar"; case .shortcuts: return "Shortcuts"; case .sharing: return "Sharing" } }
+ var symbol: String { switch self { case .general: return "gearshape"; case .capture: return "camera.viewfinder"; case .menubar: return "menubar.rectangle"; case .shortcuts: return "keyboard"; case .sharing: return "link" } }
 }
 
 // The tab bar is the window's toolbar. Each pane has its own natural height, and the window follows it, growing downward from the title bar.
@@ -98,6 +98,7 @@ struct SettingsPane: View {
    case .capture: capture
    case .menubar: MenuBarSettings()
    case .shortcuts: shortcuts
+   case .sharing: LinkSettings(s:s)
    }
   }.formStyle(.grouped).frame(width: 560).fixedSize(horizontal: false, vertical: true)
  }

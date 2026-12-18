@@ -8,6 +8,6 @@ let package = Package(
         .executable(name: "Snapline", targets: ["Snapline"])
     ],
     targets: [
-        .executableTarget(name: "Snapline")
+        .executableTarget(name: "Snapline", resources: [.copy("Resources/snapline-upload.ts")])
     ]
 )

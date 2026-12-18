@@ -1,0 +1,5 @@
+project_id = "snapline"
+
+# The function checks a dedicated Snapline upload token before reading the PNG.
+[functions.snapline-upload]
+verify_jwt = false

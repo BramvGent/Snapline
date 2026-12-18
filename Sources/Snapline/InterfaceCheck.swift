@@ -26,6 +26,13 @@ import SwiftUI
  s.applyElement("plus.magnifyingglass")
  s.selectedMark = nil
  try snapshot(ContentView(s:s).workspace,"workspace",900,640)
+ try snapshot(SettingsPane(tab:.sharing,s:s),"sharing-setup",560,480)
+ s.linkReference = "abcdefghijklmnopqrst"
+ try snapshot(SettingsPane(tab:.sharing,s:s),"sharing-connected",560,250)
+ if let image = s.flattened(), let reference = s.linkReference {
+  try snapshot(LinkReview(s:s,draft:LinkDraft(reference:reference,image:image)).background(windowBackground),"upload",480,440)
+ }
+ s.linkReference = nil
  let privateStudio = Studio(isPrivate:true)
  privateStudio.add(s.image!,name:"Private")
  privateStudio.chooseTool("drop.halffull")

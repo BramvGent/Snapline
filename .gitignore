@@ -17,3 +17,5 @@ dist/
 *.provisionprofile
 windows/**/bin/
 windows/**/obj/
+supabase/.temp/
+supabase/.branches/

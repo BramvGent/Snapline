@@ -22,6 +22,20 @@ For a demo of the capture stack, run the following command. See the [interface n
 
 Use `--bench` to measure rendering on a synthetic 5120 × 2880 capture. Add `--preview-only` to measure just the initial preview preparation.
 
+### Test optional link sharing
+
+The Mac self-test checks the disconnected state, private draft isolation, PNG flattening, clipboard ordering and signed link validation without reading Keychain or contacting Supabase. The interface check renders setup, connected settings and the upload preview.
+
+Run the Storage tests with Deno. They use a mock client and need no Supabase credentials.
+
+```sh
+deno test --no-lock supabase/functions/snapline-upload/handler_test.ts
+```
+
+For a live check, [connect a dedicated test project](user-guide.md#upload-to-link) and upload a synthetic image. Open the copied URL in a private browser window. Check that removing its query string denies access. Delete the test object in Storage and disconnect.
+
+The app bundles [the function source](../Sources/Snapline/Resources/snapline-upload.ts) and appends the upload key’s hash when you copy the code. The optional CLI entry point uses the same handler with `SNAPLINE_UPLOAD_HASH` set to the 64-character hash from the generated code. Keep project IDs, keys and signed URLs out of source control.
+
 ## Package the Mac app
 
 From the repository root, run `bash scripts/release.sh` to build for the current Mac’s architecture. Use `bash scripts/release.sh --universal` to include both Apple silicon and Intel in one app.

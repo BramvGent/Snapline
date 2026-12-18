@@ -18,7 +18,8 @@
 <p align="center">
   <a href="shots/pine-lake.png">Exported&nbsp;PNG</a> &nbsp;
   <a href="docs/user-guide.md">User&nbsp;guide</a> &nbsp;
-  <a href="docs/user-guide.md#keyboard-shortcuts">Shortcuts</a>
+  <a href="docs/user-guide.md#keyboard-shortcuts">Shortcuts</a> &nbsp;
+  <a href="#bring-your-own-supabase-project">Share&nbsp;by&nbsp;link</a>
 </p>
 
 ## Your first screenshot
@@ -38,15 +39,28 @@ The 0.1.0 preview has an ad-hoc signature and no Apple notarization. macOS may b
 - **[Compare revisions](docs/user-guide.md#compare-revisions)** side by side. Mark fixes as resolved and copy the remaining requests.
 - **[Share a sequence](docs/user-guide.md#paste-several-captures)** as separate images, a numbered contact sheet or screenshots with instructions for a coding agent.
 
+## Bring your own Supabase project
+
+**Upload to Link** shares a screenshot for 24 hours using your own Supabase storage. It’s off by default. To try it, [build Snapline for macOS from source](#run-from-source). The 0.1.0 download predates this feature.
+
+1. In **Settings → Sharing**, click **Open Supabase**. Create a dedicated project on the [Free plan](https://supabase.com/pricing). Copy the project’s dashboard URL from your browser and paste it into Snapline.
+2. Click **Copy Function Code**, then **Open Edge Functions**. In Supabase, choose **Deploy a new function → Via Editor**. Replace the sample code, name the function `snapline-upload` and deploy it.
+3. In that function’s settings, turn off **Verify JWT** and save. Only change this setting for `snapline-upload`. The function checks an upload key that Snapline stores in macOS Keychain.
+4. Back in Snapline, click **Connect**. This checks the key without sending an image.
+
+In Quick Markup, choose **More (…) → Upload to Link**. Review the PNG and click **Upload & Copy Link**. Anyone with the link can view or save the image for 24 hours.
+
+PNGs can be up to 6 MB. Later uploads remove files over 25 hours old. If you stop uploading, files stay in private storage until you [delete them in Supabase](docs/user-guide.md#manage-uploads).
+
 ## Privacy and history
 
-Snapline makes no network requests. Even [text search](docs/user-guide.md#find-a-capture) runs on your Mac. By default, Snapline copies ordinary captures to the clipboard and keeps **originals and editable marks for seven days**, even if you redact the PNG.
+Snapline works offline by default. [Text search](docs/user-guide.md#find-a-capture) runs on your Mac. Even with sharing connected, only a PNG you explicitly approve gets uploaded. Snapline copies ordinary captures to the clipboard and keeps **originals and editable marks for seven days** by default, even if you redact the PNG.
 
 For sensitive material on macOS 14 or later, choose **[Capture Private Area](docs/user-guide.md#privacy-and-history)** from the menu bar before taking the shot. Use Redact and review the result before copying. Private drafts stay out of history.
 
 ## Run from source
 
-Snapline uses SwiftUI and AppKit with no third-party dependencies. Use Xcode 15 or newer, or Command Line Tools with Swift 5.9 and the macOS 14 SDK or newer.
+The Mac app uses SwiftUI and AppKit with no third-party dependencies. Use Xcode 15 or newer, or Command Line Tools with Swift 5.9 and the macOS 14 SDK or newer.
 
 ```sh
 git clone https://github.com/BramvGent/Snapline.git

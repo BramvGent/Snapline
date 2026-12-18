@@ -1,6 +1,6 @@
 # Snapline for Mac
 
-[Shortcuts](#keyboard-shortcuts) &nbsp; [Capture](#take-a-screenshot) &nbsp; [Markup](#mark-up-and-share) &nbsp; [Search](#find-a-capture) &nbsp; [Suggestions](#suggest-a-change) &nbsp; [Compare](#compare-revisions) &nbsp; [Stacks](#paste-several-captures) &nbsp; [Privacy](#privacy-and-history)
+[Shortcuts](#keyboard-shortcuts) &nbsp; [Capture](#take-a-screenshot) &nbsp; [Markup](#mark-up-and-share) &nbsp; [Share by link](#upload-to-link) &nbsp; [Search](#find-a-capture) &nbsp; [Suggestions](#suggest-a-change) &nbsp; [Compare](#compare-revisions) &nbsp; [Stacks](#paste-several-captures) &nbsp; [Privacy](#privacy-and-history)
 
 [Install Snapline](../RELEASE_NOTES.md#install), open it and look for the viewfinder in the menu bar. Closing the editor leaves Snapline running. Choose **Open Snapline** to bring it back or **Quit Snapline** to exit.
 
@@ -71,6 +71,34 @@ In the editor, pinch to zoom and scroll to pan. Click the diagonal arrows to hid
 - In Quick Markup, press Return to copy and close. Escape clears a selection first, then finishes according to the automatic copy setting. The More menu offers **Save**, **Open in Editor** and **Keep in History Without Copying**.
 - Drag a thumbnail into another app, save a PNG or select several images in **All Captures** to export together.
 - Pin a capture above other windows to keep it in sight while you work. Choose **Copy Text** to recognize text on your Mac.
+
+### Upload to Link
+
+This experiment is available in the [macOS source build](../README.md#run-from-source). Snapline starts disconnected. Connecting adds **Upload to Link** to Quick Markup’s **More** menu and the editor’s **Image** inspector. Ordinary captures, Copy, Save and stacks stay local. Private drafts have no upload action.
+
+#### Connect your own project
+
+1. In **Settings → Sharing**, open Supabase and create a dedicated project in a **Free** organization. Check the [free plan limits](https://supabase.com/pricing) first. Use a fresh project so existing Storage policies can’t grant access to your screenshots.
+2. Open the project dashboard and copy the URL from your browser’s address bar. In Snapline, click **Paste**. You can also enter the project URL (`https://<project-id>.supabase.co`) or the 20-character project ID. Snapline only needs the ID. Keep account tokens and API keys out of this field.
+3. Click **Copy Function Code**, then **Open Edge Functions**. In the [Supabase editor](https://supabase.com/docs/guides/functions/quickstart-dashboard), choose **Deploy a new function → Via Editor**. Replace the sample code with the contents of your clipboard. Name the function `snapline-upload` and deploy it.
+4. Open that function’s settings, turn off **Verify JWT** for this function only and save. The function checks a random upload key generated on this Mac. The key stays in macOS Keychain. The function code contains its SHA-256 hash.
+5. In Snapline, click **Connect**. This sends a verification request without an image. When you see **Manage Files** and **Disconnect**, the project is connected. If verification fails, check the project ID, function name and JWT setting.
+
+One project pairs with one Mac at a time. Deploying code copied from another Mac replaces the previous Mac’s upload access. To update the function, disconnect, copy the new code on the same Mac, redeploy it to the existing function and reconnect. Supabase Free may pause inactive projects. Restore a paused project in the dashboard before trying again.
+
+#### Share a PNG
+
+Choose **Upload to Link**, check the preview and destination, then click **Upload & Copy Link**. Snapline sends the flattened PNG shown in the preview, including visible notes and redactions. The editable original, history, file name and recognized text stay on your Mac. If you copy something else during the upload, Snapline offers **Copy Link** to let you decide when to replace the clipboard.
+
+**Anyone with the signed link can view or save the PNG for 24 hours.** A recipient can keep downloaded copies. Later edits to your capture won’t change the shared PNG.
+
+#### Manage uploads
+
+The first upload creates a private `snapline-links` bucket. Keep it private. The experiment accepts PNGs up to 6 MB and checks for a limit of 150 files before each upload. Downloads count toward the project’s bandwidth allowance.
+
+Link expiry and file deletion happen separately. Each upload removes Snapline PNGs older than 25 hours. If you stop uploading, files remain in Storage. To remove an image sooner, choose **Settings → Sharing → Manage Files**, then open **snapline-links → v1**. The filename matches the last part of the link before `?token=`.
+
+**Disconnect** hides the upload actions and leaves the key in Keychain so you can reconnect by entering the same project ID. Disconnecting or clearing local history leaves remote files and existing links intact. To retire the experiment, delete the files and the `snapline-upload` function in your Supabase dashboard.
 
 ## Find an element
 

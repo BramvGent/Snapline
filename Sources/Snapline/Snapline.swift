@@ -171,7 +171,7 @@ final class GlobalShortcuts {
  let elements = ElementPicker()
  @Published var selected: UUID? {
   didSet {
-   if selected != oldValue { editorZoom = nil; feedbackTarget = nil }
+   if selected != oldValue { editorZoom = nil; feedbackTarget = nil; linkDraft = nil }
    if selected != oldValue && tool == ElementPicker.tool {
     elements.reset(); tool = "cursorarrow"
    }
@@ -471,6 +471,8 @@ final class GlobalShortcuts {
  @Published var appFilter: String? { didSet { listing = nil; pruneCaptureSelection() } }
  @Published var reviewPair: ReviewPair?
  @Published var feedbackTarget: FeedbackTarget?
+ @Published var linkDraft: LinkDraft?
+ @Published var linkReference: String?
  func toggleFavorite(_ id: UUID) {
   guard let i = shots.firstIndex(where:{ $0.id == id }) else { return }
   shots[i].favorite.toggle()
@@ -538,6 +540,7 @@ final class GlobalShortcuts {
   self.isPrivate = isPrivate
   if isPrivate { tool = "drop.halffull"; return }
   if CommandLine.arguments.contains("--self-test") || CommandLine.arguments.contains("--render-check") { return }
+  linkReference = UserDefaults.standard.string(forKey:"linkProject").flatMap(LinkProject.projectID)
   defaultTool = Self.initialTool(UserDefaults.standard.string(forKey:"defaultMarkupTool"))
   tool = defaultTool
   if let data = UserDefaults.standard.data(forKey:"captureWorkflow"), var saved = try? JSONDecoder().decode(CaptureWorkflow.self,from:data) {
@@ -566,7 +569,7 @@ final class GlobalShortcuts {
   shortcuts = proposed; persistShortcuts(); return true
  }
  func perform(_ action: String) {
-  guard privateDraft == nil, !isPrivate, reviewPair == nil, feedbackTarget == nil else { return }
+  guard privateDraft == nil, !isPrivate, reviewPair == nil, feedbackTarget == nil, linkDraft == nil else { return }
   switch action {
   case "PasteStack": pasteStack()
   case "PickCaptures": openStack(recent:true)
@@ -594,7 +597,7 @@ final class GlobalShortcuts {
  }
  func handleKey(_ event: NSEvent) -> NSEvent? {
    let flags = event.modifierFlags.intersection([.command,.shift,.option,.control])
-   if NSApp.modalWindow != nil || reviewPair != nil || feedbackTarget != nil { return event }
+   if NSApp.modalWindow != nil || reviewPair != nil || feedbackTarget != nil || linkDraft != nil { return event }
    if let action = self.recording {
     if event.keyCode == 53 { self.recording = nil; return nil }
     // Only the three capture shortcuts are required.
@@ -748,7 +751,7 @@ final class GlobalShortcuts {
   try? p.run(); NSApp.terminate(nil)
  }
  func capture(_ mode: String, privately: Bool = false) {
-  guard !isPrivate, privateDraft == nil, !stack.delivering, reviewPair == nil, feedbackTarget == nil else { return }
+  guard !isPrivate, privateDraft == nil, !stack.delivering, reviewPair == nil, feedbackTarget == nil, linkDraft == nil else { return }
   guard markup == nil else { return }
   guard !capturing, screenRecordingAllowed() else { return }; capturing = true
   stack.close(); stack.dismissNotice()
@@ -1072,7 +1075,7 @@ final class GlobalShortcuts {
  private struct ExportBitmap: @unchecked Sendable { let value: NSBitmapImageRep }
  var clipboardRequest = UUID()
  private let exportQueue = DispatchQueue(label:"Snapline PNG",qos:.userInitiated)
- private func encode<T>(_ image: NSImage, deliver: @escaping (Data) throws -> T, completion: @escaping (Result<T, Error>) -> Void) {
+ func encode<T>(_ image: NSImage, deliver: @escaping (Data) throws -> T, completion: @escaping (Result<T, Error>) -> Void) {
   guard let bitmap = image.representations.first as? NSBitmapImageRep else {
    completion(.failure(CocoaError(.fileWriteUnknown))); return
   }
@@ -1582,6 +1585,7 @@ struct ContentView: View {
   }
   .overlay(alignment:.bottom) { if s.image != nil { ToolDock(s:s).padding(.bottom,18) } }
   .feedbackEditor(s)
+  .linkSharing(s)
   .clipped()
   .onDrop(of:[.fileURL],isTargeted:nil){providers in guard let p=providers.first else{return false};_ = p.loadObject(ofClass:URL.self){url,_ in if let url {Task{@MainActor in s.load(url)}}};return true}
  }
@@ -1624,6 +1628,9 @@ struct ContentView: View {
     }
     Divider()
     group("Image") {
+     if s.canShareLink {
+      Button { s.reviewLink() } label: { Label("Upload to Link…",systemImage:"link").frame(maxWidth:.infinity) }
+     }
      Button { s.ocr() } label: { Label("Copy Text",systemImage:"text.viewfinder").frame(maxWidth:.infinity) }.help("Recognize the text in this capture and copy it")
      Button { s.previewFeedback() } label: { Label("Preview Agent Feedback",systemImage:"text.bubble").frame(maxWidth:.infinity) }
      Button { s.pin() } label: { Label("Pin Above Windows",systemImage:"pin").frame(maxWidth:.infinity) }.help("Keep this capture floating above other windows")
@@ -2205,6 +2212,7 @@ struct QuickMarkupView: View {
   .padding(.horizontal,48).padding(.top,44).padding(.bottom,36)
   .frame(maxWidth:.infinity,maxHeight:.infinity)
   .feedbackEditor(s,quick:true)
+  .linkSharing(s,quick:true)
   .background(ZStack { BlurBackdrop(); Color.black.opacity(0.38) }.ignoresSafeArea())
   .preferredColorScheme(.dark)
   .background(Group {
@@ -2262,6 +2270,9 @@ struct QuickMarkupView: View {
     }
     Button("Preview Agent Feedback…") { s.previewFeedback() }
     Divider()
+    if s.canShareLink {
+     Button { s.reviewLink() } label: { Label("Upload to Link…",systemImage:"link") }
+    }
     Button { s.saveFromMarkup() } label: { Label("Save…",systemImage:"square.and.arrow.down") }
     Button { s.editFromMarkup() } label: { Label("Open in Editor",systemImage:"macwindow") }
     Divider()
@@ -2637,6 +2648,7 @@ struct CapturePreview: View {
  let preview = isolated.stackThumbnail(isolated.shots[0])
  check(brightness(preview,50,50) < 0.02)
  board.releaseGlobally()
+ check(linkSharingTest(image:base))
  let searchable = Studio()
  searchable.add(base,name:"Sample")
  var searchableNote = counter; searchableNote.note = "Reposition the title"
@@ -2851,6 +2863,7 @@ struct CapturePreview: View {
  guard failures == 0 else { DragExport.cleanUp(); fflush(stdout); exit(1) }
  print("PASS: numbered-note typing reuses every preview tile without publishing editor updates, submit, undo and cancel")
  print("PASS: search invalidation, filters, alignment, structured feedback, redacted close-ups and revision review")
+ print("PASS: opt-in link sharing, private draft exclusion, flattened PNG, signed URL validation and clipboard ordering")
  print("PASS: private draft isolation, clipboard conflict, masked previews, note search, nudging, crop undo, grouped tools and stack recovery")
  print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, spotlight, counter notes, default capture flow, ordered PNG clipboard and byte-identical preview tiles, stored and in-memory previews")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
