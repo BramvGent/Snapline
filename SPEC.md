@@ -1,6 +1,6 @@
 # Snapline product spec · Three waves
 
-Working draft for the native apps. The [interface notes](DESIGN.md) describe today's design. This document proposes changes. Wave order is a recommendation, and the prototype targets below are hypotheses to test.
+Working draft for the native apps. The [delivery roadmap](PLAN.md) tracks current implementation order, detailed feature plans and remaining validation. The [interface notes](DESIGN.md) describe today's design. This document proposes changes. Wave order is a recommendation, and the prototype targets below are hypotheses to test.
 
 **The first experience to build** is explaining a tiny detail in a large screenshot with a trackpad. Capture a settings window. Point at a toggle, choose **Magnify**, type “Turn this on” and press Return. The result shows the whole window, a readable close-up and a note. The recipient can find the toggle without asking where it lives. The sender never draws a line.
 
@@ -8,9 +8,7 @@ Working draft for the native apps. The [interface notes](DESIGN.md) describe tod
 | --- | --- | --- |
 | 1 · Point at anything | Select, inspect, explain or hide something on screen | Annotate a nested control without drawing |
 | 2 · Give feedback and check the result | Show a change, hand it off and review the next version | Move one control and verify the revision |
-| 3 · Capture across time | Recover a missed moment or explain a workflow | Recover a vanished menu from a short local buffer |
-
-Start the Rewind feasibility test alongside Wave 1. Its cost and privacy constraints can be investigated independently of the editor. Keep release timing open until we have measurements.
+| 3 · Explain a workflow | Organize selected screenshots into a guide | Share a numbered walkthrough |
 
 ## Rules across all three waves
 
@@ -102,21 +100,7 @@ Suggest a version group when captures share a source window and similar layout w
 - Compare a resized revision, resolve one of two requests and reopen. Only the outstanding request appears in the follow-up. A deleted reference is visibly unavailable.
 - Search for text before and after masking, expiry and history clearing. No stale snippet, crop or group preview may reveal removed content.
 
-## Wave 3 · Capture across time
-
-### Rewind
-
-A menu vanished just before the shortcut. With Rewind enabled, Area opens on **Now** as usual. A narrow timeline shows the actual available interval. Scrub or use frame-step buttons to find the menu. Lock the frame, select the area and continue into Quick Markup. Returning to Now restores the shortcut-time image. Escape cancels without saving a frame.
-
-**First experiment.** Try five seconds at five frames per second on one explicitly chosen display, without audio. Keep a bounded, memory-only ring buffer. At 3840 × 2160, 25 uncompressed four-byte frames take about 791 MiB before overhead. Compare compressed frames and changed-region storage. Verify exported text remains legible at native resolution. Never upscale a preview and present it as a full-resolution capture.
-
-- Default off. Explain continuous screen access before enabling. Show a persistent recording indicator and one-click pause. Start each trial session explicitly. No retrospective frames exist while off.
-- Freeze the available interval at shortcut time. Use timestamps and show gaps honestly. Keep a crop fixed when stepping frames at the same resolution. Reset it if the display geometry changes.
-- Stop and purge on pause, lock, sleep, permission loss, display disconnection, entering Private Capture or quit. Require explicit resume after interruption. Never fill unavailable regions with an older frame.
-- Keep unselected frames out of history, OCR, search, agent access and disk caches. On confirmation, pass only the chosen crop to the usual capture policy. Release the frozen interval on exit.
-- Under memory pressure shorten the interval, then stop buffering. Preserve ordinary capture. Explain when no earlier frames are available.
-
-Measure idle desktop, scrolling text and full-screen motion on battery and external power. Record memory peaks, CPU/GPU use, energy impact, dropped frames, scrub latency and shortcut latency. Test a half-second menu at random points in the interval. Proposed prototype gates are recovery in at least 19 of 20 trials, under 100 ms p95 scrub response and a 256 MiB buffer cap at 4K. Set an energy budget from device measurements before deciding whether to ship.
+## Wave 3 · Explain a workflow
 
 ### Live pins
 
@@ -132,13 +116,12 @@ Open selected stack items together, arrange them freely or align them in a row, 
 
 ### Local agent access
 
-Offer an explicit, read-only handoff of the reviewed Wave 2 package to a named local client. Show exactly what will be shared. Scope access to one approved snapshot with expiry and revocation. No history browsing, live pins, Rewind frames or automatic execution. Changes invalidate the grant. Explain that revocation cannot recall copies already read. Test denial, expiry, replay and requests for unrelated capture IDs. Keep manual copy available throughout.
+Offer an explicit, read-only handoff of the reviewed Wave 2 package to a named local client. Show exactly what will be shared. Scope access to one approved snapshot with expiry and revocation. No history browsing, live pins or automatic execution. Changes invalidate the grant. Explain that revocation cannot recall copies already read. Test denial, expiry, replay and requests for unrelated capture IDs. Keep manual copy available throughout.
 
-## First implementation sequence
+## Original prototype sequence
 
 1. Build a deterministic settings-window fixture with nested controls, a tiny toggle, a test email and a crowded edge. Use hand-authored bounds to test the selection and magnifier interaction before investing in recognition.
 2. Compare that interaction with manual markup. If users spend more time correcting the selected element than placing a box, revise targeting before expanding the action menu.
 3. Replace fixture bounds with local detection. Add the private review path and test every output before enabling sensitive-text suggestions.
-4. In parallel with the interaction work, benchmark Rewind in an isolated prototype. Decide whether duration, frame rate or display coverage should change based on measured costs.
 
-Decisions to revisit after testing include whether element targeting should become the default in Select, which sensitive categories merit automatic suggestions, and whether Rewind can support more than one display within the agreed resource budget.
+Decisions to revisit after testing include whether element targeting should become the default in Select and which sensitive categories merit automatic suggestions.

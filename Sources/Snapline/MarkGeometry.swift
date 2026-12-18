@@ -1,7 +1,7 @@
 import AppKit
 
 // Image points measured from the top left, independent of the canvas zoom and Retina scale.
-@MainActor struct MarkGeometry {
+struct MarkGeometry {
  enum Handle: Hashable {
   case corner(left: Bool, top: Bool)
   case start, end, size

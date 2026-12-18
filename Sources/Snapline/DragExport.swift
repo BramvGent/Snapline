@@ -56,6 +56,7 @@ import UniformTypeIdentifiers
 
 extension Studio {
  func makeDragExport(_ id: UUID) -> DragExport? {
+  guard !isPrivate else { return nil }
   if id == selected { finishNote() }
   guard let shot = shots.first(where:{$0.id == id}) else { return nil }
   // The drop needs the file when the drag begins.

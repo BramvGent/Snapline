@@ -8,6 +8,7 @@ import ApplicationServices
 
 enum SettingsTab: String, CaseIterable {
  case general, capture, menubar, shortcuts
+ static let allCases: [SettingsTab] = [.general,.capture,.shortcuts]
  var title: String { switch self { case .general: return "General"; case .capture: return "Capture"; case .menubar: return "Menu Bar"; case .shortcuts: return "Shortcuts" } }
  var symbol: String { switch self { case .general: return "gearshape"; case .capture: return "camera.viewfinder"; case .menubar: return "menubar.rectangle"; case .shortcuts: return "keyboard" } }
 }
@@ -110,7 +111,8 @@ struct SettingsPane: View {
    Toggle("Show Pointer", isOn: s.modeBinding(\.includeCursor))
    if s.settingsMode == "Window" { Toggle("Include Window Shadow", isOn: s.modeBinding(\.windowShadow)) }
   } header: { Text("Capture Mode") } footer: {
-   footnote((s.settingsMode == "Area" ? "Drag to select an area. Escape cancels without changing the clipboard." : s.settingsMode == "Window" ? "Click a window to capture it. Escape cancels." : "Captures the main display after the timer.") + " The original is copied; copy again in the editor to include annotations.")
+   footnote((s.settingsMode == "Area" ? "Drag to select an area. Escape cancels without changing the clipboard." : s.settingsMode == "Window" ? "Click a window to capture it. Escape cancels." : "Captures the main display after the timer.") + (s.workflow.modes[s.settingsMode]?.copyAutomatically == true ?
+     (s.workflow.modes[s.settingsMode]?.destination == "Markup" ? " Finishing Quick Markup copies your final image. The editable original stays in history." : " The original is copied immediately.") : " Automatic copying is off."))
   }
   Section {
    Picker("Position", selection: $s.workflow.corner) { ForEach(["Bottom right", "Bottom left", "Top right", "Top left"], id: \.self) { Text($0.capitalized).tag($0) } }
@@ -123,7 +125,7 @@ struct SettingsPane: View {
 
  @ViewBuilder var shortcuts: some View {
   Section {
-   ForEach(CaptureShortcut.actions.filter { MenuBarManager.available || $0 != "MenuBar" }, id: \.self) { action in
+   ForEach(CaptureShortcut.actions, id: \.self) { action in
     let title = CaptureShortcut.title(action), on = s.recording == action
     LabeledContent(title) {
      Button { s.recording = action; s.shortcutMessage = "Press a combination for \(title). Escape cancels." + (!CaptureShortcut.required.contains(action) ? " Delete removes it." : "") } label: { Text(on ? "Type Shortcut" : s.shortcuts[action]?.label ?? "Record Shortcut").monospacedDigit().frame(minWidth: 96) }
@@ -132,17 +134,41 @@ struct SettingsPane: View {
    }
   } header: { Text("In Every App") } footer: { footnote("These work even when Snapline is in the background. " + s.shortcutMessage) }
   Section("In the Editor") {
-   ForEach([("Open Image", "⌘O"), ("Paste Image", "⌘V"), ("Add to Stack in Quick Markup", "⇧Return"), ("Save", "⌘S"), ("Undo", "⌘Z"), ("Redo", "⇧⌘Z"), ("Settings", "⌘,")], id: \.0) { label, key in LabeledContent(label) { Shortcut(text: key) } }
+   ForEach([("Open Image", "⌘O"), ("Paste Image", "⌘V"), ("Add to Stack in Quick Markup", "⇧Return"), ("Duplicate Mark", "⌘D"), ("Fit to Window", "⌘0"), ("Actual Size", "⌘1"), ("Save", "⌘S"), ("Undo", "⌘Z"), ("Redo", "⇧⌘Z"), ("Settings", "⌘,")], id: \.0) { label, key in LabeledContent(label) { Shortcut(text: key) } }
   }
   Section { Button("Restore Default Shortcuts") { if s.updateShortcuts(CaptureShortcut.defaults) { s.recording = nil; s.shortcutMessage = "Default shortcuts restored." } } }
  }
 }
 
-// Opening at login, and the two permissions Snapline can use, with where each stands.
+// Only subscribe while Settings is open. A batch of writes or expirations
+// needs just one refresh, regardless of how many captures changed.
+private struct HistoryStorageLabel: View {
+ let store: HistoryStore
+ let count: Int
+ @State private var revision = 0
+ @State private var usage = "Calculating…"
+
+ var body: some View {
+  Text("\(count == 1 ? "1 capture" : "\(count) captures") · \(usage)")
+   .foregroundStyle(.secondary).monospacedDigit()
+   .onReceive(NotificationCenter.default.publisher(for:HistoryStore.storageChanged,object:store)
+    .debounce(for:.milliseconds(350),scheduler:DispatchQueue.main)) { _ in revision += 1 }
+   .task(id:revision) {
+    let bytes: Int64? = await withCheckedContinuation { continuation in
+     store.queue.async { continuation.resume(returning:try? store.storageBytes()) }
+    }
+    guard !Task.isCancelled else { return }
+    if let bytes {
+     usage = bytes == 0 ? "0 bytes on disk" : "\(ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)) on disk"
+    } else { usage = "Size unavailable" }
+   }
+ }
+}
+
 struct GeneralSettings: View {
  @ObservedObject private var studio = Studio.shared
  @State private var confirmClear = false
- @State private var confirmUntilQuit = false
+ @State private var pendingRetention: HistoryRetention?
  @State private var atLogin = MenuBarManager.shared.opensAtLogin
  @State private var loginProblem: String?
  @State private var screenRecording = CGPreflightScreenCaptureAccess()
@@ -151,14 +177,34 @@ struct GeneralSettings: View {
   Section {
    Toggle("Open Snapline at Login", isOn: Binding(get: { atLogin }, set: { on in loginProblem = MenuBarManager.shared.setOpensAtLogin(on); atLogin = MenuBarManager.shared.opensAtLogin }))
   } header: { Text("Startup") } footer: { footnote(["Started at login, Snapline goes straight to the menu bar without opening a window.", loginProblem].compactMap { $0 }.joined(separator: " ")) }
+  Section("Editor") {
+   Picker("Default Tool",selection:Binding(get:{ studio.defaultTool },set:{ studio.setDefaultTool($0) })) {
+    ForEach(tools,id:\.icon) { tool in
+     Label(tool.icon == "number.circle" ? "Numbered Note" : tool.title,systemImage:toolSymbol(tool.icon)).tag(tool.icon)
+    }
+   }.help("Applies to new captures and imports. Private Area always starts with Redact.")
+  }
   Section {
    Picker("Keep Captures", selection: Binding(get:{ studio.historyRetention },set:{ retention in
-    if retention == .untilQuit && studio.historyRetention != .untilQuit { confirmUntilQuit = true }
+    guard retention != studio.historyRetention else { return }
+    let now = Date()
+    let cutoff = retention.cutoff(now:now)
+    // History may still be loading. Confirm a shorter window even if the
+    // visible library doesn't yet contain any affected captures.
+    if cutoff > studio.historyRetention.cutoff(now:now) || studio.shots.contains(where:{ $0.date < cutoff }) {
+     pendingRetention = retention
+    }
     else { studio.setHistoryRetention(retention) }
    })) {
     ForEach(HistoryRetention.allCases,id:\.self) { Text($0.rawValue).tag($0) }
    }
-   Button("Clear History…") { confirmClear = true }
+   HStack {
+    if studio.settings, let store = studio.historyStore {
+     HistoryStorageLabel(store:store,count:studio.shots.count)
+    }
+    Spacer()
+    Button("Clear History…") { confirmClear = true }
+   }
     .alert("Clear Capture History?",isPresented:$confirmClear) {
      Button("Clear History",role:.destructive) { studio.clearHistory() }
      Button("Cancel",role:.cancel) {}
@@ -166,10 +212,18 @@ struct GeneralSettings: View {
   } header: { Text("Capture History") } footer: {
    footnote("History includes original images and editable annotations. Until Quit keeps new captures in memory.")
   }
-  .alert("Switch to Until Quit?",isPresented:$confirmUntilQuit) {
-   Button("Clear History and Switch",role:.destructive) { studio.setHistoryRetention(.untilQuit) }
+  .alert("Switch to \(pendingRetention?.rawValue ?? "")?",isPresented:Binding(
+   get:{ pendingRetention != nil },set:{ if !$0 { pendingRetention = nil } }
+  ),presenting:pendingRetention) { retention in
+   Button(retention == .untilQuit ? "Clear History and Switch" : "Apply Limit",role:.destructive) { studio.setHistoryRetention(retention) }
    Button("Cancel",role:.cancel) {}
-  } message: { Text("This clears existing capture history. New captures are kept in memory until you quit. Exported PNGs stay where you saved them.") }
+  } message: { retention in
+   if retention == .untilQuit {
+    Text("This clears existing capture history. New captures are kept in memory until you quit. Exported PNGs stay where you saved them.")
+   } else {
+    Text("Snapline will immediately delete captures older than \(retention.rawValue.lowercased()), including favorites and their annotations. Exported PNGs stay where you saved them.")
+   }
+  }
   Section {
    permission("Screen Recording", allowed: screenRecording) { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!) }
    permission("Accessibility", allowed: accessibility) {
@@ -178,7 +232,7 @@ struct GeneralSettings: View {
     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
    }
   } header: { Text("Permissions") } footer: {
-   footnote("Screen Recording is needed to capture; after turning it on, quit and reopen Snapline. Accessibility enables automatic stack pasting and Find a Menu Bar Item. Without it, you can copy the stack and paste it manually.")
+   footnote("Screen Recording is needed to capture; after turning it on, quit and reopen Snapline. Accessibility enables automatic stack pasting. Without it, you can copy the stack and paste it manually.")
   }
   // Coming back from System Settings is when these change.
   .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

@@ -2,11 +2,13 @@ import AppKit
 import ImageIO
 
 enum HistoryRetention: String, CaseIterable {
- case untilQuit = "Until Quit", week = "7 Days", month = "30 Days", forever = "Forever"
+ case untilQuit = "Until Quit", day = "24 Hours", threeDays = "3 Days", week = "7 Days", month = "30 Days", forever = "Forever"
 
  func cutoff(now: Date = Date()) -> Date {
   switch self {
   case .untilQuit: return .distantFuture
+  case .day: return now.addingTimeInterval(-86400)
+  case .threeDays: return now.addingTimeInterval(-3 * 86400)
   case .week: return now.addingTimeInterval(-7 * 86400)
   case .month: return now.addingTimeInterval(-30 * 86400)
   case .forever: return .distantPast
@@ -25,18 +27,25 @@ struct HistoryMark: Codable, Sendable {
  var width: CGFloat
  var note: String
  var counterDiameter: CGFloat?
+ var calloutCenter: CGPoint?
+ var calloutZoom: CGFloat?
+ var feedback: String?
+ var proposal: Proposal?
 
  init(_ mark: Mark) {
   id = mark.id; tool = mark.tool; start = mark.start; end = mark.end
   text = mark.text; points = mark.points; width = mark.width; note = mark.note; counterDiameter = mark.counterDiameter
+  calloutCenter = mark.calloutCenter; calloutZoom = mark.calloutZoom; feedback = mark.feedback; proposal = mark.proposal
   let color = mark.tint.usingColorSpace(.extendedSRGB) ?? .systemPurple.usingColorSpace(.extendedSRGB)!
   rgba = [color.redComponent, color.greenComponent, color.blueComponent, color.alphaComponent]
  }
 
  var mark: Mark? {
   guard rgba.count == 4 else { return nil }
-  return Mark(id:id,tool:tool,start:start,end:end,text:text,points:points,
+  var result = Mark(id:id,tool:tool,start:start,end:end,text:text,points:points,
               tint:NSColor(srgbRed:rgba[0],green:rgba[1],blue:rgba[2],alpha:rgba[3]),width:width,note:note,counterDiameter:counterDiameter)
+  result.calloutCenter = calloutCenter; result.calloutZoom = calloutZoom; result.feedback = feedback; result.proposal = proposal
+  return result
  }
 }
 
@@ -48,14 +57,21 @@ struct HistoryRecord: Codable, Sendable {
  var size: CGSize
  var marks: [HistoryMark]
  var savedURL: URL?
+ var favorite: Bool?
+ var activeApp: String?
+ var reviews: [UUID:ReviewState]?
+ var revisionReviews: [UUID:[UUID:ReviewState]]?
 
  init(_ shot: Shot) {
   id = shot.id; name = shot.name; date = shot.date; size = shot.size
   marks = shot.marks.map(HistoryMark.init); savedURL = shot.savedURL
+  revisionReviews = shot.revisionReviews.isEmpty ? nil : shot.revisionReviews
+  favorite = shot.favorite; activeApp = shot.activeApp; reviews = shot.reviews.isEmpty ? nil : shot.reviews
  }
 }
 
 final class HistoryStore: Sendable {
+ static let storageChanged = Notification.Name("Snapline.HistoryStorageChanged")
  let root: URL
  let queue = DispatchQueue(label:"Snapline.History",qos:.utility)
  private var files: FileManager { .default }
@@ -63,6 +79,28 @@ final class HistoryStore: Sendable {
  init(root: URL) { self.root = root }
 
  func folder(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString,isDirectory:true) }
+
+ // Run on the history queue alongside writes and deletions. Read only file
+ // sizes, including thumbnails and annotations, without decoding any images.
+ func storageBytes() throws -> Int64 {
+  let directories: [URL]
+  do {
+   directories = try files.contentsOfDirectory(at:root,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+  } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+   return 0
+  }
+  var total: Int64 = 0
+  for directory in directories where UUID(uuidString:directory.lastPathComponent) != nil {
+   let info = try directory.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+   guard info.isDirectory == true, info.isSymbolicLink != true else { continue }
+   let entries = try files.contentsOfDirectory(at:directory,includingPropertiesForKeys:[.isRegularFileKey,.fileSizeKey])
+   for entry in entries where ["original.png","thumbnail.png","capture.json"].contains(entry.lastPathComponent) {
+    let values = try entry.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey])
+    if values.isRegularFile == true, let size = values.fileSize { total += Int64(size) }
+   }
+  }
+  return total
+ }
 
  func write(_ record: HistoryRecord, original: NSImage?) throws {
   let directory = folder(record.id)
@@ -83,6 +121,7 @@ final class HistoryStore: Sendable {
    try preview.write(to:directory.appendingPathComponent("thumbnail.png"),options:.atomic)
   }
   try JSONEncoder().encode(record).write(to:metadata,options:.atomic)
+  NotificationCenter.default.post(name:Self.storageChanged,object:self)
  }
 
  func load(_ retention: HistoryRetention, now: Date = Date()) -> [Shot] {
@@ -103,7 +142,11 @@ final class HistoryStore: Sendable {
    guard record.size.width.isFinite, record.size.height.isFinite, record.size.width > 0, record.size.height > 0 else { return nil }
    let marks = record.marks.compactMap(\.mark)
    guard marks.count == record.marks.count else { return nil }
-   return Shot(id:id,image:nil,directory:directory,size:record.size,name:record.name,date:record.date,marks:marks,savedURL:record.savedURL)
+   var shot = Shot(id:id,image:nil,directory:directory,size:record.size,name:record.name,date:record.date,marks:marks,savedURL:record.savedURL)
+   shot.favorite = record.favorite ?? false; shot.activeApp = record.activeApp
+   shot.reviews = record.reviews ?? [:]
+   shot.revisionReviews = record.revisionReviews ?? [:]
+   return shot
   }.sorted { ($0.date, $0.id.uuidString) > ($1.date, $1.id.uuidString) }
  }
 
@@ -121,7 +164,10 @@ final class HistoryStore: Sendable {
  func clear() throws { try removeItem(root) }
 
  private func removeItem(_ url: URL) throws {
-  do { try files.removeItem(at:url) }
+  do {
+   try files.removeItem(at:url)
+   NotificationCenter.default.post(name:Self.storageChanged,object:self)
+  }
   catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
  }
 }
@@ -146,6 +192,7 @@ extension Studio {
     guard self.historyRevision == revision else { return }
     self.shots.append(contentsOf:restored)
     self.pruneHistory()
+    self.historySearch.refresh(self)
     if self.selected == nil, !restored.isEmpty { self.section = "History" }
    }
   }
@@ -154,7 +201,8 @@ extension Studio {
   }
  }
 
- func historyChanged(_ shot: Shot) {
+ func historyChanged(_ shot: Shot, imageChanged: Bool = true) {
+  if imageChanged { historySearch.invalidate(shot.id,in:self) }
   guard historyStore != nil, historyRetention != .untilQuit else { return }
   historyPending[shot.id] = shot
   historyDebounce?.cancel()
@@ -192,12 +240,15 @@ extension Studio {
   }
  }
 
- func deleteFromHistory(_ id: UUID) {
-  historyPending.removeValue(forKey:id)
+ func deleteFromHistory(_ ids: Set<UUID>) {
+  historySearch.invalidate(ids,in:self)
+  for id in ids { historyPending.removeValue(forKey:id) }
   guard let historyStore else { return }
   historyStore.queue.async {
-   do { try historyStore.remove(id) }
-   catch { DispatchQueue.main.async { self.status = "Could not delete capture history: \(error.localizedDescription)" } }
+   for id in ids {
+    do { try historyStore.remove(id) }
+    catch { DispatchQueue.main.async { self.status = "Could not delete capture history: \(error.localizedDescription)" } }
+   }
   }
  }
 
@@ -210,6 +261,8 @@ extension Studio {
   for pin in pins { pin.close() }; pins = []
   selected = nil; selectedMark = nil; shots = []; marks = []; undoStates = []; redoMarks = []
   clearCaptureSelection()
+  historySearch.clear(self)
+  appFilter = nil; galleryFilter = .all; reviewPair = nil; feedbackTarget = nil
   guard let historyStore else { return }
   historyStore.queue.async {
    do { try historyStore.clear() }
@@ -223,14 +276,14 @@ extension Studio {
   if retention == .untilQuit { clearHistory() }
   else {
    pruneHistory()
-   for shot in shots where shot.directory == nil { historyChanged(shot) }
+   for shot in shots where shot.directory == nil { historyChanged(shot,imageChanged:false) }
   }
  }
 
  func pruneHistory() {
   guard historyRetention != .untilQuit else { return }
   let cutoff = historyRetention.cutoff()
-  for shot in shots where shot.date < cutoff { remove(shot.id) }
+  removeCaptures(Set(shots.lazy.filter { $0.date < cutoff }.map(\.id)))
  }
 }
 
@@ -250,10 +303,15 @@ func historySelfTest() -> Int {
   NSRect(origin:.zero,size:size).fill()
   image.unlockFocus()
   let now = Date()
+  let initialBytes = try store.storageBytes()
+  check(initialBytes == 0)
+  check(HistoryRetention.day.cutoff(now:now) == now.addingTimeInterval(-86400))
+  check(HistoryRetention.threeDays.cutoff(now:now) == now.addingTimeInterval(-259200))
   let export = root.appendingPathComponent("export.png")
   let mark = Mark(tool:"number.circle",start:CGPoint(x:0.1,y:0.2),end:CGPoint(x:0.8,y:0.7),
                   text:"1",points:[CGPoint(x:0.4,y:0.5)],tint:NSColor(srgbRed:0.1,green:0.2,blue:0.3,alpha:0.4),width:12,note:"Review this")
   var recent = Shot(image:image,name:"Recent",date:now,marks:[mark],savedURL:export)
+  recent.favorite = true; recent.activeApp = "Sample"; recent.reviews[mark.id] = .needsWork
   let old = Shot(image:image,name:"Old",date:now.addingTimeInterval(-8 * 86400))
   let broken = Shot(image:image,name:"Broken",date:now)
   let badImage = Shot(image:image,name:"Broken PNG",date:now)
@@ -269,6 +327,7 @@ func historySelfTest() -> Int {
   let loaded = HistoryStore(root:root).load(.forever,now:now)
   check(loaded.map(\.id) == [recent.id,old.id])
   if let restored = loaded.first {
+   check(restored.favorite && restored.activeApp == "Sample" && restored.reviews[mark.id] == .needsWork)
    check(restored.original == nil && restored.size == size && restored.name == recent.name && restored.date == now && restored.savedURL == export)
    let bitmap = restored.image?.tiffRepresentation.flatMap { NSBitmapImageRep(data:$0) }
    check(bitmap?.size == size && (bitmap?.colorAt(x:0,y:0)?.usingColorSpace(.deviceRGB)?.redComponent ?? 0) > 0.9)
@@ -281,11 +340,28 @@ func historySelfTest() -> Int {
   } else { check(false) }
   check(store.load(.week,now:now).map(\.id) == [recent.id])
   check(!FileManager.default.fileExists(atPath:store.folder(old.id).path))
+  try store.remove(broken.id)
+  try store.remove(badImage.id)
+  let expected = try ["original.png","thumbnail.png","capture.json"].reduce(Int64.zero) { total,name in
+   total + Int64(try Data(contentsOf:store.folder(recent.id).appendingPathComponent(name)).count)
+  }
+  try Data("export".utf8).write(to:export)
+  let usage = try store.storageBytes()
+  check(usage == expected && usage > 0)
+  let dayOld = Shot(image:image,name:"Day",date:now.addingTimeInterval(-86400))
+  let twoDaysOld = Shot(image:image,name:"Two days",date:now.addingTimeInterval(-2 * 86400))
+  let fourDaysOld = Shot(image:image,name:"Four days",date:now.addingTimeInterval(-4 * 86400))
+  for shot in [dayOld,twoDaysOld,fourDaysOld] { try store.write(HistoryRecord(shot),original:image) }
+  check(store.load(.threeDays,now:now).map(\.id) == [recent.id,dayOld.id,twoDaysOld.id])
+  check(store.load(.day,now:now).map(\.id) == [recent.id,dayOld.id])
+  check(store.load(.day,now:now.addingTimeInterval(1)).map(\.id) == [recent.id])
+  let remainingBytes = try store.storageBytes()
+  check(remainingBytes == expected)
   check(store.load(.untilQuit).isEmpty && !FileManager.default.fileExists(atPath:root.path))
  } catch {
   print("FAIL: history check threw \(error)")
   failures += 1
  }
- if failures == 0 { print("PASS: history round trip, lazy image restore, metadata-only updates, retention and corrupt entries") }
+ if failures == 0 { print("PASS: history round trip, lazy image restore, metadata-only updates, storage usage, retention and corrupt entries") }
  return failures
 }

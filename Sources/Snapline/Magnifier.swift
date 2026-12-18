@@ -1,18 +1,41 @@
 import AppKit
 
-@MainActor enum Magnifier {
+enum Magnifier {
  // Work in the same point space as Studio.paint. Keep both the source and the
  // inset inside the image, even when a taller notes column lifts the image.
- static func inset(for region: CGRect, bounds: CGRect, avoiding: [CGRect] = []) -> CGRect? {
+ // One layout for the renderer and hit testing, in bottom-left image coordinates.
+ static func layout(_ marks: [Mark], in bounds: CGRect) -> [UUID:CGRect] {
+  func flipped(_ r: CGRect) -> CGRect {
+   CGRect(x:r.minX,y:bounds.maxY-r.maxY,width:r.width,height:r.height)
+  }
+  var obstacles = marks.filter { $0.tool != "number.circle" }.map { flipped(MarkGeometry(mark:$0,image:bounds.size).bounds) }
+  var boxes: [UUID:CGRect] = [:]
+  for mark in marks where mark.tool == "plus.magnifyingglass" {
+   let region = flipped(MarkGeometry(mark:mark,image:bounds.size).area)
+   if let box = inset(for:region,bounds:bounds,avoiding:obstacles,center:mark.calloutCenter,zoom:mark.calloutZoom) {
+    obstacles.append(box); boxes[mark.id] = box
+   }
+  }
+  return boxes
+ }
+
+ static func inset(for region: CGRect, bounds: CGRect, avoiding: [CGRect] = [], center: CGPoint? = nil, zoom requested: CGFloat? = nil) -> CGRect? {
   let target = region.intersection(bounds)
   guard target.width >= 1, target.height >= 1, bounds.width > 12, bounds.height > 12 else { return nil }
   let safe = bounds.insetBy(dx:6,dy:6)
   let obstacles = avoiding.filter { !$0.isEmpty }.map { $0.insetBy(dx:-5,dy:-5) }
   var best: CGRect?
   var bestCost = CGFloat.infinity
-  for zoom: CGFloat in [2,1.75,1.5,1.25] {
+  let maximum = min(4,max(1.25,requested ?? 2))
+  for zoom in ([4,3,2,1.75,1.5,1.25] as [CGFloat]) where zoom <= maximum {
    let w = target.width*zoom, h = target.height*zoom
    guard w <= safe.width, h <= safe.height else { continue }
+   if let center {
+    let box = CGRect(x:min(max(bounds.minX+center.x*bounds.width-w/2,safe.minX),safe.maxX-w),
+                     y:min(max(bounds.maxY-center.y*bounds.height-h/2,safe.minY),safe.maxY-h),
+                     width:w,height:h)
+    if !box.intersects(target.insetBy(dx:-8,dy:-8)) { return box }
+   }
    let gap = min(36,max(14,min(w,h)*0.45))
    let x = target.midX-w/2, y = target.midY-h/2
    // Try the closest positions first, then slide toward the image edges.
@@ -23,7 +46,7 @@ import AppKit
      let box = CGRect(x:min(max(px,safe.minX),safe.maxX-w),
                       y:min(max(py,safe.minY),safe.maxY-h),width:w,height:h)
      guard !box.intersects(target.insetBy(dx:-8,dy:-8)) else { continue }
-     var cost = (2-zoom) * 2 + hypot(box.midX-target.midX,box.midY-target.midY)/hypot(bounds.width,bounds.height)
+     var cost = (maximum-zoom) * 2 + hypot(box.midX-target.midX,box.midY-target.midY)/hypot(bounds.width,bounds.height)
      // Wide controls tend to sit in repeated rows. Prefer a horizontal
      // leader so the enlargement cannot impersonate the next row's value.
      if target.width >= 1.4*target.height && abs(box.midY-target.midY) > target.height/2 {
@@ -42,11 +65,34 @@ import AppKit
   return best
  }
 
+ // Keep new badges on the image and away from the magnified detail. A
+ // corner or an edge may leave room on only one side of the selection.
+ static func noteAnchor(for target: CGRect, inset: CGRect, bounds: CGRect) -> CGPoint {
+  let gap: CGFloat = 24
+  let candidates = [
+   CGPoint(x:target.maxX+gap,y:target.midY),
+   CGPoint(x:target.minX-gap,y:target.midY),
+   CGPoint(x:target.midX,y:target.maxY+gap),
+   CGPoint(x:target.midX,y:target.minY-gap)
+  ]
+  let dx = min(18,bounds.width/2), dy = min(18,bounds.height/2)
+  let possible = candidates.map {
+   CGPoint(x:min(bounds.maxX-dx,max(bounds.minX+dx,$0.x)),
+           y:min(bounds.maxY-dy,max(bounds.minY+dy,$0.y)))
+  }
+  func cost(_ point: CGPoint) -> CGFloat {
+   let badge = CGRect(x:point.x-18,y:point.y-18,width:36,height:36)
+   let a = badge.intersection(inset), b = badge.intersection(target)
+   return a.width*a.height + b.width*b.height
+  }
+  return possible.min { cost($0) < cost($1) } ?? CGPoint(x:target.midX,y:target.midY)
+ }
+
  // The caller supplies a privacy-filtered base image, never the composite with
  // notes or other magnifiers. Return the inset so later calls can avoid it.
  @discardableResult
  static func draw(source: NSImage, region: CGRect, bounds: CGRect, avoiding: [CGRect],
-                  tint: NSColor = .systemRed) -> CGRect? {
+                  tint: NSColor = .systemRed, position: CGRect? = nil) -> CGRect? {
   let target = region.intersection(bounds)
   guard target.width >= 1, target.height >= 1, let context = NSGraphicsContext.current else { return nil }
   NSGraphicsContext.saveGraphicsState()
@@ -65,7 +111,7 @@ import AppKit
    path.stroke()
   }
   let outline = frame(target.insetBy(dx:-2,dy:-2))
-  guard let box = inset(for:target,bounds:bounds,avoiding:avoiding) else {
+  guard let box = position ?? inset(for:target,bounds:bounds,avoiding:avoiding) else {
    stroke(outline)
    return nil
   }
@@ -79,6 +125,17 @@ import AppKit
   stroke(outline)
 
   let bezel = frame(box)
+  // A neutral raised edge distinguishes the close-up from a second control
+  // in the original UI. Keep the leader and the source outline in the mark tint.
+  NSGraphicsContext.saveGraphicsState()
+  let shadow = NSShadow()
+  shadow.shadowColor = NSColor.black.withAlphaComponent(0.30)
+  shadow.shadowBlurRadius = 5
+  shadow.shadowOffset = CGSize(width:0,height:-1)
+  shadow.set()
+  NSColor.white.setFill()
+  bezel.fill()
+  NSGraphicsContext.restoreGraphicsState()
   var crop = target.offsetBy(dx:-bounds.minX,dy:-bounds.minY)
   if context.isFlipped { crop.origin.y = bounds.height-crop.maxY }
   let sx = source.size.width/bounds.width, sy = source.size.height/bounds.height
@@ -89,7 +146,12 @@ import AppKit
   box.fill()
   source.draw(in:box,from:crop,operation:.sourceOver,fraction:1,respectFlipped:true,hints:nil)
   NSGraphicsContext.restoreGraphicsState()
-  stroke(bezel)
+  NSColor.white.setStroke()
+  bezel.lineWidth = 3
+  bezel.stroke()
+  NSColor.black.withAlphaComponent(0.42).setStroke()
+  bezel.lineWidth = 1
+  bezel.stroke()
   return box
  }
 
@@ -104,6 +166,10 @@ import AppKit
   let toggle = CGRect(x:626,y:184,width:58,height:34)
   guard let detail = inset(for:toggle,bounds:CGRect(x:0,y:0,width:760,height:410)),
         detail.maxX < toggle.minX, detail.midY == toggle.midY else { return false }
+
+  let anchor = noteAnchor(for:toggle,inset:detail,bounds:CGRect(x:0,y:0,width:760,height:410))
+  guard !detail.insetBy(dx:-16,dy:-16).contains(anchor),
+        !toggle.insetBy(dx:-16,dy:-16).contains(anchor) else { return false }
 
   // Verify that the note column's vertical offset never shifts sampled pixels.
   let image = NSImage(size:bounds.size,flipped:false) { rect in

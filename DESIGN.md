@@ -16,23 +16,25 @@ Snapline is a tool people open dozens of times a day to capture, mark up and sen
     History          | stage with the floating tool bar    | inspector (250)
     Settings              | status line: result, tool hint      |
 
-- Sidebar: All Captures at the top, then capture history with a thumbnail and the time it was taken. An orange dot marks a capture with no exported PNG. Right-click a capture to rename or delete it. Settings sits at the bottom left, where Notes and Reminders keep their own secondary button.
-- Toolbar: the window title is the capture name and the subtitle its pixel size and saved state. The three capture buttons carry their current shortcut in the tooltip. Typing in the search field switches to All Captures and filters by name.
+- Sidebar: All Captures at the top, then capture history with a thumbnail and the time it was taken. Right-click a capture to rename or delete it. Settings sits at the bottom left, where Notes and Reminders keep their own secondary button.
+- Toolbar: the window title is the capture name and the subtitle its pixel size and saved state. The three capture buttons carry their current shortcut in the tooltip. Typing in the search field switches to All Captures and filters by name, numbered notes, active app and locally recognized text.
 - Stage: the capture, with the tool bar floating over the bottom edge on the system material. With nothing open the stage shows the standard empty state: a symbol, a title, one line of explanation and the two ways to start.
-- Inspector: color, line width, the selected mark, the capture timer, then Copy Text and Pin Above Windows. After a save it also shows where the file went. The toolbar button on the far right hides it.
+- Inspector: appearance and actions for the current tool or mark, followed by Copy Text and Pin Above Windows. The capture timer lives in Capture settings. After a save it also shows where the file went. The toolbar button on the far right hides it.
 - Status line: the last result on the left, a one-line hint for the active tool on the right.
-- All Captures: a grid of thumbnails with editable names, like a Finder icon view.
-- Settings: a window of its own with the categories across the top as toolbar tabs (General, Capture, Menu Bar, Shortcuts), the standard macOS settings window. Each tab is a grouped form, and the window takes the height of the open tab. It opens from the sidebar, the menu bar menus and Command-comma, and stays open beside the editor.
+- All Captures: a grid of annotated thumbnails grouped by date, with editable names, favorites, app filters and a comparison action for two selected images.
+- Settings: a window of its own with the categories across the top as toolbar tabs (General, Capture, Shortcuts), the standard macOS settings window. Each tab is a grouped form, and the window takes the height of the open tab. It opens from the sidebar, the menu bar menus and Command-comma, and stays open beside the editor.
 
-**Menu bar prototype.** Icon hiding and its companion bar are currently disabled. The following two paragraphs describe the prototype.
+The menu bar offers capture, private area review, stack actions, the editor and settings. The unrelated icon organizer remains in the source as an inactive experiment.
 
-In the menu bar, next to the viewfinder icon, sit the parts that hide other icons: a chevron that points the way the icons will move, a solid hairline divider, and a dashed one for the always-hidden section. All three are template images, so they follow the menu bar's own color. A divider that is pushed wide draws nothing.
-
-The bar that holds the hidden icons hangs under the menu bar, its right end below the chevron. It is one row of app icons at 18 points in 32 point cells, on the same dark blurred backing as the finder and the floating thumbnail, with a 10 point corner radius. A hairline separates always-hidden icons, hidden icons and the ones macOS left out. The icon under the pointer gets a faint white highlight, the one chosen with the arrow keys the accent color. Check it with `--demo --bar --screenshot .build/bar.png`.
+The dock groups related tools under eight primary buttons. The edit action stays within reach via Select. Redact has its own button. Locked element selections expose Outline, Note, Magnify and More. The full editor adds zoom and Focus above the canvas. In Private Area, Review and Discard replace normal sharing actions.
 
 Quick markup and the floating thumbnail are always dark, like the system's own screenshot controls, because they sit on top of whatever is on screen rather than inside a window.
 
 On macOS 14 and later, Snapline provides its own area selection overlay when ScreenCaptureKit is available. When it starts, every display is photographed and shown frozen behind the overlay, lightly shaded, so nothing on screen changes while you frame it and the capture is a crop of that picture. The crosshair is two white hairlines with a soft dark edge that run the full width and height of the display (the snap lines, drawn out from the pointer when the overlay opens), with short heavier ticks around a small gap at the pointer. Corners land on whole points. Near a visible window edge or the bottom of the menu bar, the crosshair snaps to it: that line and the visible run of the edge turn the accent color. Command turns snapping off. Dragging darkens everything outside the selection, which gets a hairline outline and viewfinder brackets just outside its corners. Beside the pointer, on the side away from the selection, sits the loupe: 16 by 16 points at 9 points each, unsmoothed, on a point grid, with the crosshair through the middle; under it the position (or the size while dragging) in tabular digits, and the color under the pointer as a swatch and sRGB hex code. A strip of key hints (Space, Shift, Option, Command, arrows, Escape) shows near the bottom for three seconds. On release, Quick Markup opens immediately. Its crop grips sit just outside the image so dragging inside stays available to the drawing tools. Other destinations keep the movable selection until a click inside or Return confirms it. Check it with `--demo --selection --screenshot shots/selection.png`, and `--hover` for the moment before the drag. macOS 13 keeps the system crosshair.
+
+Alignment guides appear only during a drag. Command bypasses snapping. Search highlights and alignment guides are editor overlays and never become part of the PNG.
+
+Suggest Change attaches a requested change to a mark. A plain arrow stays visual until the author opts into movement instructions. Agent Feedback previews the exact text beside the attachment order. Compare uses the older capture for the initial review checklist, with independent zoom for each side.
 
 ## Tokens
 
@@ -54,6 +56,7 @@ San Francisco throughout, at the sizes the system text styles give. Buttons, men
 
 ## Checking changes
 
+    .build/debug/Snapline --render-check "$(mktemp -d)"
     .build/debug/Snapline --screenshot shots/now.png
     .build/debug/Snapline --demo --screenshot shots/editor.png
     .build/debug/Snapline --demo --history --screenshot shots/history.png

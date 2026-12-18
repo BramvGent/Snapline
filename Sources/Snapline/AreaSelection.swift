@@ -24,11 +24,12 @@ import ScreenCaptureKit
  // The --screenshot demo holds still, whatever the real pointer does.
  private(set) var still = false
  private(set) var quickMarkup = false
+ private(set) var privately = false
 
  @available(macOS 14.0, *)
- static func begin(includeCursor: Bool, quickMarkup: Bool, completion: @escaping (Outcome) -> Void) {
+ static func begin(includeCursor: Bool, quickMarkup: Bool, privately: Bool = false, completion: @escaping (Outcome) -> Void) {
   guard current == nil else { completion(.cancelled); return }
-  let selection = AreaSelection(); current = selection; selection.completion = completion; selection.quickMarkup = quickMarkup
+  let selection = AreaSelection(); current = selection; selection.completion = completion; selection.quickMarkup = quickMarkup; selection.privately = privately
   Task { @MainActor in
    let edges = windowFrames()
    guard let frames = await freeze(includeCursor: includeCursor) else { current = nil; completion(.unavailable); return }
@@ -195,11 +196,22 @@ import ScreenCaptureKit
  private func end(_ outcome: Outcome) {
   guard AreaSelection.current === self else { return }
   observers.forEach { NotificationCenter.default.removeObserver($0) }; observers = []
-  windows.forEach { $0.orderOut(nil) }
-  setCursorHidden(false); NSCursor.arrow.set()
   AreaSelection.current = nil
   let completion = self.completion; self.completion = nil
+  // Quick Markup opens synchronously underneath the higher-level selection
+  // windows. Leave the frozen image in place until the new panel is ready,
+  // so the desktop never has to appear or take focus between the two panels.
+  if quickMarkup, case .captured = outcome {
+   completion?(outcome)
+   hideOverlays()
+   return
+  }
+  hideOverlays()
   completion?(outcome)
+ }
+ private func hideOverlays() {
+  windows.forEach { $0.orderOut(nil) }
+  setCursorHidden(false); NSCursor.arrow.set()
  }
 
  // For --demo --selection --screenshot: a made-up desktop with the example capture as a window. By default a selection
@@ -311,6 +323,7 @@ final class SelectionWindow: NSPanel {
  private let hint = CALayer(), review = CALayer()
  // The frozen picture's bytes, for reading the color under the pointer. Copied once, off the main thread.
  private var pixels: CFData?
+ private var requestedPixels = false
 
  // The loupe shows 16 by 16 points around the crosshair, 9 points each.
  private static let cells: CGFloat = 16, zoom: CGFloat = 9, strip: CGFloat = 48
@@ -325,6 +338,12 @@ final class SelectionWindow: NSPanel {
   super.init(frame: frame)
   wantsLayer = true
   build()
+ }
+ // Only the screen with a loupe needs a full pixel readback. Avoid allocating
+ // and releasing a second display-sized buffer for each untouched monitor.
+ private func prepareLoupePixels() {
+  guard !requestedPixels else { return }
+  requestedPixels = true
   let picture = shown
   DispatchQueue.global(qos: .userInitiated).async {
    let data = picture.dataProvider?.data
@@ -390,7 +409,7 @@ final class SelectionWindow: NSPanel {
 
  // A strip of key hints near the bottom of the display, gone after a few seconds or as soon as you start dragging.
  private func buildHint() {
-  let image = AreaStyle.hintImage(quickMarkup:owner?.quickMarkup == true)
+  let image = AreaStyle.hintImage(quickMarkup:owner?.quickMarkup == true,privately:owner?.privately == true)
   hint.contents = image.layerContents(forContentsScale: scale)
   let floor = screen.visibleFrame.minY - screen.frame.minY
   hint.frame = CGRect(x: ((bounds.width - image.size.width) / 2).rounded(), y: floor + 28, width: image.size.width, height: image.size.height)
@@ -524,6 +543,7 @@ final class SelectionWindow: NSPanel {
  }
 
  private func move(to raw: CGPoint) {
+  prepareLoupePixels()
   let p = CGPoint(x: min(max(raw.x, 0), bounds.width), y: min(max(raw.y, 0), bounds.height))
   let corner = CGPoint(x: p.x.rounded(), y: p.y.rounded())
   if moving, let a = anchor, let rect = selection {
@@ -735,11 +755,11 @@ enum AreaStyle {
   return CGColor(colorSpace: space, components: components)
  }
  // Show the relevant actions before drawing and while adjusting the crop.
- static func hintImage(review: Bool = false, quickMarkup: Bool = false) -> NSImage {
+ static func hintImage(review: Bool = false, quickMarkup: Bool = false, privately: Bool = false) -> NSImage {
   var items: [(key: String?, label: String)] = review
    ? [(nil, "Drag edges to resize · Drag inside to move · Click inside to capture"), ("↩", "Capture"), ("esc", "Cancel")]
    : [(nil, "Drag to select"), ("⌃", "Capture on release"), ("Space", "Move"), ("⇧", "Square"), ("⌥", "From Center"), ("⌘", "No Snapping"), ("←→", "Nudge"), ("esc", "Cancel")]
-  if quickMarkup { items[0] = (nil,"Drag to capture"); items.remove(at:1) }
+  if quickMarkup { items[0] = (nil,privately ? "Private Area · Drag to review" : "Drag to capture"); items.remove(at:1) }
   let labelFont = NSFont.systemFont(ofSize: 12), keyFont = NSFont.systemFont(ofSize: 11, weight: .medium)
   let lead: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor(white: 1, alpha: 0.95)]
   let label: [NSAttributedString.Key: Any] = [.font: labelFont, .foregroundColor: NSColor(white: 1, alpha: 0.7)]

@@ -5,7 +5,9 @@ import Vision
 /// No app metadata or recognized strings are retained.
 enum ElementDetection {
  static func candidates(in image: CGImage) -> [CGRect] {
+  guard !Task.isCancelled else { return [] }
   let controls = controlBounds(in: image)
+  guard !Task.isCancelled else { return [] }
   var labels = [CGRect]()
   let request = VNRecognizeTextRequest()
   request.recognitionLevel = .fast
@@ -16,6 +18,7 @@ enum ElementDetection {
      (try? VNImageRequestHandler(cgImage: image).perform([request])) != nil {
    let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
    for observation in request.results ?? [] {
+    guard !Task.isCancelled else { return [] }
     guard let text = observation.topCandidates(1).first, text.confidence >= 0.3 else { continue }
     let box = observation.boundingBox
     let rect = CGRect(x: box.minX * bounds.width, y: (1 - box.maxY) * bounds.height,
@@ -63,6 +66,7 @@ enum ElementDetection {
   defer { withExtendedLifetime(context) {} }
   var edges = [UInt8](repeating: 0, count: w * h)
   for y in 1..<(h - 1) {
+   guard !Task.isCancelled else { return [] }
    for i in (y * w + 1)..<(y * w + w - 1) {
     let v = Int(pixels[i])
     if abs(v - Int(pixels[i-1])) >= 12 || abs(v - Int(pixels[i-w])) >= 12 {
@@ -75,12 +79,14 @@ enum ElementDetection {
   var result = [CGRect]()
   var component = [Int]()
   for seed in edges.indices where edges[seed] != 0 {
+   guard !Task.isCancelled else { return [] }
    var left = seed % w, right = left, top = seed / w, bottom = top
    component.removeAll(keepingCapacity: true)
    component.append(seed)
    edges[seed] = 0
    var cursor = 0
    while cursor < component.count {
+    if cursor.isMultiple(of:4096), Task.isCancelled { return [] }
     let i = component[cursor]
     cursor += 1
     let x = i % w, y = i / w

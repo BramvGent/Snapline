@@ -7,6 +7,10 @@ import CoreImage.CIFilterBuiltins
 import Carbon
 
 struct Mark: Identifiable, Equatable { let id: UUID; var tool: String; var start: CGPoint; var end: CGPoint; var text: String = "Note"; var points: [CGPoint] = []; var tint: NSColor = .systemPurple; var width: CGFloat = 4; var note: String = ""; var counterDiameter: CGFloat?
+ var calloutCenter: CGPoint?
+ var calloutZoom: CGFloat?
+ var feedback: String?
+ var proposal: Proposal?
  var badgeDiameter: CGFloat { counterDiameter ?? 32 }
  var editsInline: Bool { tool == "textformat" || tool == "number.circle" }
  init(id: UUID = UUID(), tool: String, start: CGPoint, end: CGPoint, text: String = "Note", points: [CGPoint] = [], tint: NSColor = .systemPurple, width: CGFloat = 4, note: String = "", counterDiameter: CGFloat? = nil) {
@@ -23,6 +27,10 @@ struct Shot: Identifiable {
  var redo: [[Mark]] = []
  var undo: [[Mark]] = []
  var savedURL: URL?
+ var favorite = false
+ var activeApp: String?
+ var reviews: [UUID:ReviewState] = [:]
+ var revisionReviews: [UUID:[UUID:ReviewState]] = [:]
 
  init(id: UUID = UUID(), image: NSImage?, directory: URL? = nil, size: CGSize? = nil, name: String, date: Date = Date(), marks: [Mark] = [], savedURL: URL? = nil) {
   self.id = id; original = image; self.directory = directory; self.size = size ?? image?.size ?? .zero
@@ -78,31 +86,22 @@ struct CaptureShortcut: Codable, Equatable {
  var label: String { (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "") + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "") + key.uppercased() }
  static let defaults: [String: CaptureShortcut] = [
   "Area": .init(key:"2",code:19,modifiers:NSEvent.ModifierFlags([.command,.shift]).rawValue),
-  "Window": .init(key:"3",code:20,modifiers:NSEvent.ModifierFlags([.command,.shift]).rawValue),
-  "Fullscreen": .init(key:"4",code:21,modifiers:NSEvent.ModifierFlags([.command,.shift]).rawValue),
-  "PasteStack": .init(key:"v",code:9,modifiers:NSEvent.ModifierFlags([.command,.option]).rawValue),
-  "PickCaptures": .init(key:"v",code:9,modifiers:NSEvent.ModifierFlags([.command,.shift]).rawValue)
+  "Window": .init(key:"3",code:20,modifiers:NSEvent.ModifierFlags([.command,.shift,.option]).rawValue),
+  "Fullscreen": .init(key:"4",code:21,modifiers:NSEvent.ModifierFlags([.command,.shift,.option]).rawValue)
  ]
  static let required = ["Area","Window","Fullscreen"]
- static let actions = required + ["PasteStack","PickCaptures","MenuBar","FindItem"]
+ static let actions = required + ["PrivateArea","PasteStack","PickCaptures"]
  static func title(_ action: String) -> String {
   switch action {
+  case "PrivateArea": return "Capture Private Area"
   case "PasteStack": return "Paste Capture Stack"
   case "PickCaptures": return "Choose Recent Captures"
-  case "MenuBar": return "Show or Hide Menu Bar Items"
-  case "FindItem": return "Find a Menu Bar Item"
   default: return "Capture \(action == "Fullscreen" ? "Screen" : action)"
   }
  }
- static func restored(_ saved: [String:CaptureShortcut], legacy: Bool) -> [String:CaptureShortcut] {
-  guard Set(saved.keys).isSuperset(of:required), Set(saved.keys).isSubset(of:actions) else { return defaults }
-  var result = saved
-  if legacy {
-   for (action, shortcut) in defaults where result[action] == nil {
-    if !result.values.contains(where:{ $0.code == shortcut.code && $0.modifiers == shortcut.modifiers }) { result[action] = shortcut }
-   }
-  }
-  return result
+ static func restored(_ saved: [String:CaptureShortcut], legacy _: Bool) -> [String:CaptureShortcut] {
+  guard Set(saved.keys).isSuperset(of:required) else { return defaults }
+  return saved.filter { actions.contains($0.key) }
  }
  private static let recordableCharacters = CharacterSet.alphanumerics.union(.punctuationCharacters).union(.symbols)
 
@@ -155,7 +154,10 @@ final class GlobalShortcuts {
 @MainActor final class Studio: ObservableObject {
  // One studio for the window and the menu bar item, so both act on the same captures.
  static let shared = Studio()
- let historyStore: HistoryStore? = {
+ let isPrivate: Bool
+ var privateDraft: Studio? { didSet { historySearch.refresh(self) } }
+ lazy var historyStore: HistoryStore? = {
+  guard !isPrivate else { return nil }
   guard !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--") }),
         let support = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first else { return nil }
   return HistoryStore(root:support.appendingPathComponent("Snapline/History",isDirectory:true))
@@ -165,19 +167,50 @@ final class GlobalShortcuts {
  var historyDebounce: DispatchWorkItem?
  var historyRevision = 0
  var historyExpiry: Timer?
- @Published var shots: [Shot] = []
+ @Published var shots: [Shot] = [] { didSet { listing = nil } }
  let elements = ElementPicker()
  @Published var selected: UUID? {
   didSet {
+   if selected != oldValue { editorZoom = nil; feedbackTarget = nil }
    if selected != oldValue && tool == ElementPicker.tool {
     elements.reset(); tool = "cursorarrow"
    }
   }
  }
- @Published var marks: [Mark] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}), shots[i].marks != marks { shots[i].marks = marks; historyChanged(shots[i]) } } }
+ @Published var marks: [Mark] = [] {
+  didSet {
+   guard let i = shots.firstIndex(where:{ $0.id == selected }), shots[i].marks != marks else { return }
+   if !shots[i].reviews.isEmpty {
+    // Layer order may change without changing an individual request.
+    let before = shots[i].marks
+    shots[i].reviews = shots[i].reviews.filter { id,_ in
+     guard let previous = before.first(where:{ $0.id == id }) else { return false }
+     return marks.contains(previous)
+    }
+   }
+   if !shots[i].revisionReviews.isEmpty {
+    let unchanged = Set(shots[i].marks.filter { marks.contains($0) }.map(\.id))
+    shots[i].revisionReviews = shots[i].revisionReviews.compactMapValues { decisions in
+     let kept = decisions.filter { unchanged.contains($0.key) }
+     return kept.isEmpty ? nil : kept
+    }
+   }
+   shots[i].marks = marks
+   historyChanged(shots[i])
+  }
+ }
  @Published var redoMarks: [[Mark]] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].redo = redoMarks } } }
- @Published var tool = "arrow.up.right"
- @Published var section = "Workspace" { didSet { if section != "History" { clearCaptureSelection() } } }
+ static func initialTool(_ saved: String?) -> String {
+  tools.first(where: { $0.icon == saved })?.icon ?? "number.circle"
+ }
+ @Published var defaultTool = Studio.initialTool(nil)
+ @Published var tool = Studio.initialTool(nil)
+ func setDefaultTool(_ value: String, preferences: UserDefaults = .standard) {
+  defaultTool = Self.initialTool(value)
+  preferences.set(defaultTool, forKey:"defaultMarkupTool")
+  if selected == nil { chooseTool(defaultTool) }
+ }
+ @Published var section = "Workspace" { didSet { if section != "History" { listing = nil; clearCaptureSelection() } else if focusMode { toggleFocusMode() }; historySearch.refresh(self) } }
  @Published var status = "Ready"
  // True while the Settings window is open; setting it opens or closes the window (Settings.swift).
  @Published var settings = false { didSet { if !settings { recording = nil }; SettingsWindow.shared.sync(open: settings) } }
@@ -191,13 +224,19 @@ final class GlobalShortcuts {
  @Published var workflow = CaptureWorkflow() { didSet { if let data = try? JSONEncoder().encode(workflow) { UserDefaults.standard.set(data, forKey: "captureWorkflow") } } }
  @Published var settingsMode = "Area"
  @Published var inspector = true
+ @Published var focusMode = false
+ var sidebarWasCollapsed = false
+ @Published var editorZoom: CGFloat?
  weak var editorWindow: NSWindow?
  var preview: NSPanel?
  var previewDismissal: DispatchWorkItem?
  // One preview path for the sidebar, grid and floating thumbnail, never a full-size load: a capture stored in history uses its
  // 512-pixel thumbnail file (bounded cache in Shot); one still in memory gets a 512-pixel copy of its original, dropped once stored.
  private var thumbnails: [UUID: NSImage] = [:]
- func invalidateCropPreview(_ id: UUID) { thumbnails[id] = nil; autoCopiedShot = nil }
+ func invalidateCropPreview(_ id: UUID) {
+  thumbnails[id] = nil; autoCopiedShot = nil
+  GalleryPreviewStore.shared.remove(id)
+ }
  func thumbnail(_ shot: Shot) -> NSImage {
   guard let original = shot.original else { thumbnails[shot.id] = nil; return shot.thumbnail }
   if let image = thumbnails[shot.id] { return image }
@@ -242,42 +281,65 @@ final class GlobalShortcuts {
  static let markupTitle = "Snapline Quick Markup"
  var markup: NSPanel?
  var markupArea: AreaCrop?
+ var cropUndo: [(depth:Int,rect:CGRect)] = []
+ var cropRedo: [(depth:Int,rect:CGRect)] = []
+ var canUndo: Bool { !undoStates.isEmpty || !cropUndo.isEmpty }
+ var canRedo: Bool { !redoMarks.isEmpty || !cropRedo.isEmpty }
  var markupAutoCopy = false
  var markupRestore: (() -> Void)?
  func showMarkup(_ id: UUID, screen: NSScreen?, autoCopy: Bool, area: AreaCrop? = nil, restore: (() -> Void)?) {
   dismissPreview(); dismissMarkup()
-  select(id)
+  if selected != id || section != "Workspace" || selectedMark != nil { select(id) }
   markupArea = area
   markupAutoCopy = autoCopy; markupRestore = restore
   let frame = (screen ?? NSScreen.main)?.frame ?? NSRect(x:0,y:0,width:1440,height:900)
   let panel = MarkupPanel(contentRect:frame, styleMask:[.borderless], backing:.buffered, defer:false)
   panel.title = Studio.markupTitle
+  panel.animationBehavior = .none
   panel.isReleasedWhenClosed = false; panel.level = .statusBar; panel.collectionBehavior = [.moveToActiveSpace,.fullScreenAuxiliary]
   panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = false
   panel.contentView = NSHostingView(rootView: QuickMarkupView(s:self))
-  panel.setFrame(frame, display:true)
+  panel.setFrame(frame, display:false)
   markup = panel
-  NSApp.activate(ignoringOtherApps:true); panel.makeKeyAndOrderFront(nil)
+  if !NSApp.isActive { NSApp.activate(ignoringOtherApps:true) }
+  panel.makeKeyAndOrderFront(nil)
   status = "Mark up your capture. Return copies, Escape finishes."
  }
  func dismissMarkup() {
   finishNote(); markup?.orderOut(nil); markup = nil
   if markupArea != nil {
+   cropUndo.removeAll(); cropRedo.removeAll()
    markupArea = nil
    if let shot = shots.first(where:{ $0.id == selected }) { historyChanged(shot) }
   }
  }
- // Finishing keeps the marks in the session. With automatic copy on, the clipboard gets the marked-up version so it never holds a stale original.
+ // Quick Markup publishes only the finished version.
  func finishMarkup(copy force: Bool = false) {
   guard markup != nil else { return }
   finishNote()
-  if force || (markupAutoCopy && !marks.isEmpty) { copy(successMessage:"Copied with annotations") }
+  if isPrivate { finishPrivate(review:force); return }
+  if force || markupAutoCopy {
+   copy(successMessage:"Capture copied") { [weak self] success in
+    guard let self, !success, self.status != "Preparing PNG…", self.markup == nil, !self.capturing,
+          self.privateDraft == nil, !self.stack.delivering else { return }
+    if self.status.contains("Clipboard") || self.status == "Could not encode PNG" {
+     self.stack.notify(self.status,studio:self)
+    }
+   }
+  }
   dismissMarkup()
   let restore = markupRestore; markupRestore = nil; restore?()
  }
- func editFromMarkup() { guard let id = selected else { return }; markupRestore = nil; dismissMarkup(); showEditor(id) }
- func saveFromMarkup() { markupRestore = nil; dismissMarkup(); if let id = selected { showEditor(id) }; save() }
- @Published var selectedMark: UUID? { didSet { if selectedMark != oldValue { lastStyleEdit = nil } } }
+ func editFromMarkup() { guard !isPrivate else { return }; guard let id = selected else { return }; markupRestore = nil; dismissMarkup(); showEditor(id) }
+ func saveFromMarkup() { guard !isPrivate else { return }; markupRestore = nil; dismissMarkup(); if let id = selected { showEditor(id) }; save() }
+ // One selection change when switching notes, with no intermediate deselection.
+ @Published private var selection: (mark: UUID?, editing: UUID?) = (nil,nil) {
+  didSet { if selection.mark != oldValue.mark { lastStyleEdit = nil } }
+ }
+ var selectedMark: UUID? {
+  get { selection.mark }
+  set { if selection.mark != newValue { selection.mark = newValue } }
+ }
  var activeMark: Mark? { marks.first { $0.id == selectedMark } }
  func chooseTool(_ tool: String) {
   finishNote()
@@ -290,37 +352,65 @@ final class GlobalShortcuts {
  }
  // The number note or text being typed. Kept here rather than in the canvas, so copying, saving, pinning or switching captures
  // commits what is in the open box instead of leaving it out of the image.
- @Published var editingNote: UUID?
- @Published var noteDraft = ""
+ var editingNote: UUID? {
+  get { selection.editing }
+  set { if selection.editing != newValue { selection.editing = newValue } }
+ }
+ let noteHover = NoteHover()
+ var hoveredNumber: UUID? {
+  get { noteHover.id }
+  set { if noteHover.id != newValue { noteHover.id = newValue } }
+ }
+ let focusNumber = PassthroughSubject<UUID,Never>()
+ // Only the notes column observes keystrokes.
+ final class NumberDraft: ObservableObject {
+  @Published var text = ""
+ }
+ let numberDraft = NumberDraft()
+ @Published var textDraft = ""
  func beginNote(_ mark: Mark) {
   guard mark.editsInline, mark.id != editingNote else { return }
-  finishNote()
-  selectedMark = mark.id; noteDraft = mark.tool == "textformat" ? mark.text : mark.note; editingNote = mark.id
+  // The notes column can also be clicked while Find Element has a locked region.
+  if tool == ElementPicker.tool { chooseTool("cursorarrow") }
+  else if let id = editingNote, let i = marks.firstIndex(where:{ $0.id == id }), marks[i].tool == "number.circle" {
+   saveNumber(at:i)
+  } else { finishNote() }
+  if mark.tool == "textformat" { textDraft = mark.text }
+  else if numberDraft.text != mark.note { numberDraft.text = mark.note }
+  selection = (mark.id,mark.id)
+  if mark.tool == "number.circle" { focusNumber.send(mark.id) }
  }
- // While you type, the canvas previews the text or note live.
+ // Inline text still previews directly on the image.
  var noteBeingEdited: Mark? {
-  guard var m = marks.first(where:{$0.id == editingNote}) else { return nil }
-  let typed = noteDraft.trimmingCharacters(in:.whitespaces)
-  if m.tool == "textformat" { m.text = typed } else { m.note = typed }
+  guard let editingNote, var m = marks.first(where:{$0.id == editingNote}), m.tool == "textformat" else { return nil }
+  m.text = textDraft.trimmingCharacters(in:.whitespaces)
   return m
+ }
+ private func saveNumber(at index: Int) {
+  guard numberDraft.text != marks[index].note else { return }
+  let typed = numberDraft.text.trimmingCharacters(in:.whitespaces)
+  guard typed != marks[index].note else { return }
+  var next = marks
+  next[index].note = typed
+  commit(next)
  }
  func finishNote(save: Bool = true) {
   guard let id = editingNote else { return }
   editingNote = nil
   guard let i = marks.firstIndex(where:{$0.id == id}) else { return }
-  let typed = noteDraft.trimmingCharacters(in:.whitespaces)
   if marks[i].tool == "textformat" {
+   let typed = textDraft.trimmingCharacters(in:.whitespaces)
    // Text that ends up empty is removed, so cancelled or cleared text leaves nothing invisible behind.
    let final = save ? typed : marks[i].text
    if final.isEmpty { selectedMark = id; deleteMark() }
    else if final != marks[i].text { var next = marks; next[i].text = final; commit(next) }
-  } else if save, marks[i].note != typed { var next = marks; next[i].note = typed; commit(next) }
+  } else if save { saveNumber(at:i) }
  }
  func deleteEditingNote() { guard let id = editingNote else { return }; editingNote = nil; selectedMark = id; deleteMark() }
  // Color and width changes apply to the selected mark at once, from the inspector and from quick markup alike.
  @Published var lineWidth: Double = 4 { didSet { if lineWidth != oldValue { applyStyle { $0.width = lineWidth } } } }
  var undoStates: [[Mark]] = [] { didSet { if let i = shots.firstIndex(where: {$0.id == selected}) { shots[i].undo = undoStates } } }
- func commit(_ next: [Mark]) { undoStates.append(marks); marks = next; redoMarks = []; lastStyleEdit = nil }
+ func commit(_ next: [Mark]) { cropRedo.removeAll(); undoStates.append(marks); marks = next; redoMarks = []; lastStyleEdit = nil }
  var lastStyleEdit: (id: UUID, at: Date)?
  // Applies a color or width change to the selected mark right away. Dragging a slider or the color wheel is one undo step, not dozens.
  func applyStyle(_ change: (inout Mark) -> Void) {
@@ -346,10 +436,14 @@ final class GlobalShortcuts {
   guard let im = image else { return nil }
   if p.x >= im.size.width {
    var top: CGFloat = 24
-   for row in noteLayout(im.size,marks:marks).rows { if p.y >= top-8 && p.y <= top+row.height+8 { return row.mark.id }; top += row.height+16 }
+   for row in cachedLayout(im.size,marks:marks).rows { if p.y >= top-8 && p.y <= top+row.height+8 { return row.mark.id }; top += row.height+16 }
    return nil
   }
-  return marks.reversed().first { $0.tool == "number.circle" && MarkGeometry(mark:$0,image:im.size).contains(p,tolerance:4) }?.id
+  return badge(at:p,tolerance:4)?.id
+ }
+ func badge(at point: CGPoint, tolerance: CGFloat) -> Mark? {
+  guard let image else { return nil }
+  return marks.reversed().first { $0.tool == "number.circle" && MarkGeometry(mark:$0,image:image.size).contains(point,tolerance:tolerance) }
  }
  @Published var text = "Add your note"
  @Published var color: Color = markRed { didSet { if color != oldValue { applyStyle { $0.tint = NSColor(color) } } } }
@@ -370,10 +464,39 @@ final class GlobalShortcuts {
  @Published var shortcuts = CaptureShortcut.defaults
  @Published var recording: String? { didSet { if recording != nil { globalShortcuts.clear() } else { _ = globalShortcuts.register(shortcuts) } } }
  @Published var shortcutMessage = "Click a shortcut, then press a new combination. Escape cancels."
- @Published var search = "" { didSet { pruneCaptureSelection() } }
+ let historySearch = HistorySearch()
+ @Published var searchProgress: String?
+ @Published var search = "" { didSet { listing = nil; pruneCaptureSelection(); historySearch.refresh(self) } }
+ @Published var galleryFilter = GalleryFilter.all { didSet { listing = nil; pruneCaptureSelection() } }
+ @Published var appFilter: String? { didSet { listing = nil; pruneCaptureSelection() } }
+ @Published var reviewPair: ReviewPair?
+ @Published var feedbackTarget: FeedbackTarget?
+ func toggleFavorite(_ id: UUID) {
+  guard let i = shots.firstIndex(where:{ $0.id == id }) else { return }
+  shots[i].favorite.toggle()
+  historyChanged(shots[i],imageChanged:false); pruneCaptureSelection()
+ }
  @Published private(set) var captureSelection: Set<UUID> = []
  private var captureSelectionAnchor: UUID?
- var visibleCaptures: [Shot] { shots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) } }
+ private var listing: GalleryListing?
+ var galleryListing: GalleryListing {
+  if let listing, listing.searchRevision == historySearch.revision { return listing }
+  let result = GalleryListing(captures:visibleCaptures,all:shots,searchRevision:historySearch.revision)
+  if section == "History" { listing = result }
+  return result
+ }
+ var visibleCaptures: [Shot] {
+  if let listing, listing.searchRevision == historySearch.revision { return listing.captures }
+  let query = search.trimmingCharacters(in:.whitespacesAndNewlines)
+  if query.isEmpty && appFilter == nil && galleryFilter == .all { return shots }
+  return shots.filter { shot in
+   guard galleryFilter.accepts(shot), appFilter == nil || appFilter == shot.activeApp else { return false }
+   return query.isEmpty || shot.name.localizedCaseInsensitiveContains(query) ||
+    shot.activeApp?.localizedCaseInsensitiveContains(query) == true ||
+    shot.marks.contains { $0.tool == "number.circle" && $0.note.localizedCaseInsensitiveContains(query) } ||
+    historySearch.matches(shot.id,query:query)
+  }
+ }
  func clearCaptureSelection() {
   if !captureSelection.isEmpty { captureSelection.removeAll() }
   captureSelectionAnchor = nil
@@ -411,7 +534,12 @@ final class GlobalShortcuts {
  let stack = CaptureStack()
  let globalShortcuts = GlobalShortcuts()
  var keyMonitor: Any?
- init() {
+ init(isPrivate: Bool = false) {
+  self.isPrivate = isPrivate
+  if isPrivate { tool = "drop.halffull"; return }
+  if CommandLine.arguments.contains("--self-test") || CommandLine.arguments.contains("--render-check") { return }
+  defaultTool = Self.initialTool(UserDefaults.standard.string(forKey:"defaultMarkupTool"))
+  tool = defaultTool
   if let data = UserDefaults.standard.data(forKey:"captureWorkflow"), var saved = try? JSONDecoder().decode(CaptureWorkflow.self,from:data) {
    // Area and Window still set to the old default thumbnail switch to quick markup once; an explicit Editor or Keep working choice stays.
    if saved.quickMarkup == nil { for mode in ["Area","Window"] where saved.modes[mode]?.destination == "Thumbnail" { saved.modes[mode]?.destination = "Markup" }; saved.quickMarkup = true }
@@ -438,11 +566,11 @@ final class GlobalShortcuts {
   shortcuts = proposed; persistShortcuts(); return true
  }
  func perform(_ action: String) {
+  guard privateDraft == nil, !isPrivate, reviewPair == nil, feedbackTarget == nil else { return }
   switch action {
   case "PasteStack": pasteStack()
   case "PickCaptures": openStack(recent:true)
-  case "MenuBar": if MenuBarManager.available { MenuBarManager.shared.toggle() }
-  case "FindItem": MenuBarFinder.shared.toggle()
+  case "PrivateArea": capture("Area", privately:true)
   default: capture(action)
   }
  }
@@ -460,8 +588,13 @@ final class GlobalShortcuts {
   let failed = globalShortcuts.register(shortcuts)
   if !failed.isEmpty { shortcutMessage = "Global shortcuts unavailable for \(failed.map(CaptureShortcut.title).joined(separator: ", ")). Choose new combinations in Settings."; status = shortcutMessage }
   keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-   guard let self else { return event }
+   guard let owner = self else { return event }
+   return (owner.privateDraft ?? owner).handleKey(event)
+  }
+ }
+ func handleKey(_ event: NSEvent) -> NSEvent? {
    let flags = event.modifierFlags.intersection([.command,.shift,.option,.control])
+   if NSApp.modalWindow != nil || reviewPair != nil || feedbackTarget != nil { return event }
    if let action = self.recording {
     if event.keyCode == 53 { self.recording = nil; return nil }
     // Only the three capture shortcuts are required.
@@ -475,18 +608,29 @@ final class GlobalShortcuts {
     }
     if self.shortcuts.contains(where: { $0.key != action && $0.value.code == candidate.code && $0.value.modifiers == candidate.modifiers }) { self.shortcutMessage = "That combination is already assigned to another shortcut."; return nil }
     let key = candidate.key
-    if flags == .command && ["o","v","c","s","z","q","w",","].contains(key) || flags == [.command,.shift] && key == "z" { self.shortcutMessage = "That combination is reserved for a standard app action."; return nil }
+    if flags == .command && ["o","v","c","s","z","q","w",",","d","0","1","-","="].contains(key) || flags == [.command,.shift] && key == "z" { self.shortcutMessage = "That combination is reserved for a standard app action."; return nil }
     var proposed = self.shortcuts; proposed[action] = candidate
     if self.updateShortcuts(proposed) { self.recording = nil; self.shortcutMessage = "Shortcut saved. Works in every app." }; return nil
    }
    if self.settingsFocused || self.stack.panel != nil { return event }
    if flags == .shift, (event.keyCode == 36 || event.keyCode == 76), self.markup != nil,
       NSApp.keyWindow === self.markup, !(self.markup?.firstResponder is NSTextView) {
-    self.addMarkupToStack(); return nil
+    if !isPrivate { self.addMarkupToStack() }; return nil
    }
    if self.section == "History", let window = NSApp.keyWindow, window === self.editorWindow, !(window.firstResponder is NSTextView) {
     if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "a" { self.selectAllCaptures(); return nil }
     if flags.isEmpty, event.keyCode == 53, !self.captureSelection.isEmpty { self.clearCaptureSelection(); return nil }
+   }
+   if let window = NSApp.keyWindow, window === self.editorWindow || window === self.markup,
+      !(window.firstResponder is NSTextView), self.section == "Workspace" {
+    if self.selectedMark != nil, flags == .command, event.charactersIgnoringModifiers?.lowercased() == "d" {
+     if !event.isARepeat { duplicateMark() }
+     return nil
+    }
+    if self.selectedMark != nil, [123,124,125,126].contains(event.keyCode), flags.isEmpty || flags == .shift {
+     nudge(event.keyCode,step:flags == .shift ? 10 : 1); return nil
+    }
+    if window === editorWindow, focusMode, event.keyCode == 53, selectedMark == nil, tool != ElementPicker.tool { toggleFocusMode(); return nil }
    }
    if self.tool == ElementPicker.tool, self.section == "Workspace", flags.isEmpty || (flags == .shift && event.keyCode == 48),
       let window = NSApp.keyWindow, window === self.editorWindow || window === self.markup,
@@ -501,45 +645,84 @@ final class GlobalShortcuts {
      if event.keyCode == 36 || event.keyCode == 76 { self.finishMarkup(copy:true); return nil }
     }
    }
+   if isPrivate { return event }
    if let action = self.shortcuts.first(where: { $0.value.code == event.keyCode && $0.value.modifiers == flags.rawValue })?.key { if !event.isARepeat { self.perform(action) }; return nil }
    return event
-  }
  }
  func nameBinding(_ id: UUID) -> Binding<String> {
   Binding(get:{ self.shots.first(where:{$0.id == id})?.name ?? "" },set:{ name in
    if let i = self.shots.firstIndex(where:{$0.id == id}) {
     self.shots[i].name = name
-    self.historyChanged(self.shots[i])
+    self.historyChanged(self.shots[i],imageChanged:false)
     self.pruneCaptureSelection()
    }
   })
  }
  func select(_ id: UUID) { finishNote(); guard let shot = shots.first(where: {$0.id == id}) else { return }; selected = id; marks = shot.marks; redoMarks = shot.redo; undoStates = shot.undo; selectedMark = nil; section = "Workspace" }
  func remove(_ id: UUID) {
-  finishNote()
-  thumbnails[id] = nil
-  if autoCopiedShot == id { autoCopiedShot = nil }
-  stack.remove(id)
-  shots.removeAll { $0.id == id }
+  removeCaptures([id])
+  status = "Capture removed from history"
+ }
+
+ // Expiry can drop many captures together. Refilter only once, and never
+ // submit an unrelated note just because the minute timer fired.
+ func removeCaptures(_ ids: Set<UUID>) {
+  guard !ids.isEmpty else { return }
+  let removingOpenCapture = selected.map(ids.contains) ?? false
+  if removingOpenCapture { finishNote() }
+  for id in ids {
+   thumbnails[id] = nil
+   GalleryPreviewStore.shared.remove(id)
+   if autoCopiedShot == id { autoCopiedShot = nil }
+   stack.remove(id)
+  }
+  shots.removeAll { ids.contains($0.id) }
+  if let appFilter, !shots.contains(where:{ $0.activeApp == appFilter }) { self.appFilter = nil }
   pruneCaptureSelection()
-  deleteFromHistory(id)
-  if selected == id {
+  deleteFromHistory(ids)
+  if removingOpenCapture {
    selected = nil; selectedMark = nil; marks = []; undoStates = []; redoMarks = []
    if section != "History", let next = shots.first { select(next.id) }
   }
-  status = "Capture removed from history"
  }
  // While you type in a field (search, a capture name, a note), Command-V pastes text there instead of adding an image.
  func paste() { if let field = NSApp.keyWindow?.firstResponder as? NSTextView { field.paste(nil); return }; guard let im = NSImage(pasteboard: .general) else { status = "No image on the clipboard"; return }; add(im, name: "Clipboard image") }
- func undo() { finishNote(); if let previous = undoStates.popLast() { redoMarks.append(marks); marks = previous; selectedMark = nil; lastStyleEdit = nil } }
- func redo() { finishNote(); if let next = redoMarks.popLast() { undoStates.append(marks); marks = next; selectedMark = nil } }
+ func undo() {
+  finishNote()
+  if let area = markupArea, let step = cropUndo.last, step.depth == undoStates.count {
+   cropUndo.removeLast()
+   cropRedo.append((step.depth,area.rect))
+   resizeMarkupArea(step.rect,recording:false)
+   return
+  }
+  if let previous = undoStates.popLast() { redoMarks.append(marks); marks = previous; selectedMark = nil; lastStyleEdit = nil } }
+ func redo() {
+  finishNote()
+  if let area = markupArea, let step = cropRedo.last, step.depth == undoStates.count {
+   cropRedo.removeLast()
+   cropUndo.append((step.depth,area.rect))
+   resizeMarkupArea(step.rect,recording:false)
+   return
+  }
+  if let next = redoMarks.popLast() { undoStates.append(marks); marks = next; selectedMark = nil } }
  var savedURL: URL? { shots.first(where: {$0.id == selected})?.savedURL }
  func revealSavedImage() { if let url = savedURL { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
  var image: NSImage? { shots.first(where: {$0.id == selected})?.image }
- @Published var capturing = false
+ @Published var capturing = false { didSet { historySearch.refresh(self) } }
  var pins: [NSWindow] = []
  func load(_ url: URL) { guard let image = NSImage(contentsOf: url) else { status = "This file could not be opened"; return }; add(image, name: url.deletingPathExtension().lastPathComponent) }
- func add(_ image: NSImage, name: String) { finishNote(); let s = Shot(image: image, name: name); shots.insert(s, at: 0); selected = s.id; marks = []; redoMarks = []; undoStates = []; selectedMark = nil; section = "Workspace"; historyChanged(s); status = "Capture ready." }
+ func add(_ image: NSImage, name: String, activeApp: String? = nil) {
+  finishNote()
+  var shot = Shot(image:image,name:name)
+  shot.activeApp = activeApp
+  shots.insert(shot,at:0)
+  selected = shot.id
+  marks = []; redoMarks = []; undoStates = []; selectedMark = nil
+  section = "Workspace"
+  chooseTool(isPrivate ? "drop.halffull" : defaultTool)
+  historyChanged(shot)
+  status = "Capture ready."
+ }
  func open() { let p = NSOpenPanel(); p.allowedContentTypes = [.png,.jpeg,.heic,.tiff]; if p.runModal() == .OK, let url = p.url { load(url) } }
  // Without Screen Recording permission, macOS still lets screencapture "succeed" but returns only the wallpaper.
  // macOS applies a new grant only after a relaunch, so this check stays false until Snapline is reopened.
@@ -564,7 +747,9 @@ final class GlobalShortcuts {
   p.arguments = ["-c","sleep 1; /usr/bin/open \"$0\"",Bundle.main.bundlePath]
   try? p.run(); NSApp.terminate(nil)
  }
- func capture(_ mode: String) {
+ func capture(_ mode: String, privately: Bool = false) {
+  guard !isPrivate, privateDraft == nil, !stack.delivering, reviewPair == nil, feedbackTarget == nil else { return }
+  guard markup == nil else { return }
   guard !capturing, screenRecordingAllowed() else { return }; capturing = true
   stack.close(); stack.dismissNotice()
   let preferences = workflow.modes[mode] ?? CapturePreferences()
@@ -580,12 +765,25 @@ final class GlobalShortcuts {
    let screen = display ?? screen
    self.capturing = false
    if let image = captured {
-    self.add(image, name: "\(mode) capture")
-    if preferences.copyAutomatically {
+    if privately {
+     let draft = Studio(isPrivate:true)
+     self.privateDraft = draft
+     self.clipboardRequest = UUID()
+     draft.add(image,name:"Private capture")
+     draft.showMarkup(draft.shots[0].id,screen:screen,autoCopy:false,area:area) { [weak self] in
+      self?.privateDraft = nil
+      if wasActive { windows.forEach { $0.orderFront(nil) }; self?.editorWindow?.makeKeyAndOrderFront(nil) }
+      else { NSApp.deactivate(); previousApp?.activate(options:[]) }
+     }
+     return
+    }
+    let appName = previousApp == .current ? nil : previousApp?.localizedName
+    self.add(image, name: "\(mode) capture",activeApp:appName)
+    if preferences.copyAutomatically && preferences.destination != "Markup" {
      let id = self.selected
      self.copy { success in if success { self.autoCopiedShot = id } }
     }
-    if self.workflow.sound { NSSound(named:"Pop")?.play() }
+    if self.workflow.sound { DispatchQueue.main.async { NSSound(named:"Pop")?.play() } }
     if preferences.destination == "Editor", let id = self.selected { self.showEditor(id) }
     else if preferences.destination == "Markup", let id = self.selected {
      // When finished, hand focus back to wherever you were: the Snapline windows you had open, or the app you were in.
@@ -607,6 +805,11 @@ final class GlobalShortcuts {
   }
   // The system screenshot tool: window picking, the full screen, and area selection where Snapline's own is not available.
   let system = {
+   if privately {
+    deliver(nil,nil,"Private capture requires the in-memory area picker.",nil)
+    self.stack.notify("Private capture unavailable. The in-memory picker requires macOS 14 or later and screen access.",studio:self)
+    return
+   }
    let temp = FileManager.default.temporaryDirectory.appendingPathComponent("Snapline-\(UUID()).png")
    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
    var arguments = mode == "Area" ? ["-i","-s"] : mode == "Window" ? ["-i","-w"] : ["-m"]
@@ -626,7 +829,7 @@ final class GlobalShortcuts {
   DispatchQueue.main.asyncAfter(deadline: .now() + Double(preferences.delay) + 0.4) {
    // Area freezes the screen and uses Snapline's own crosshair and loupe (AreaSelection.swift).
    guard mode == "Area", #available(macOS 14.0, *) else { system(); return }
-   AreaSelection.begin(includeCursor: preferences.includeCursor, quickMarkup: preferences.destination == "Markup") { outcome in
+   AreaSelection.begin(includeCursor: preferences.includeCursor, quickMarkup: privately || preferences.destination == "Markup", privately:privately) { outcome in
     switch outcome {
     case .captured(let image, let display, let area): deliver(image, display, nil, area)
     case .cancelled: deliver(nil, nil, "Capture cancelled", nil)
@@ -648,9 +851,12 @@ final class GlobalShortcuts {
   return render(source,marks:shot.marks,cache:open ? resources(source) : nil)
  }
  // Numbered notes are listed in a white column to the right of the image, so they never cover the capture.
- static let noteStyle: [NSAttributedString.Key: Any] = [.font:NSFont.systemFont(ofSize:17),.foregroundColor:NSColor(calibratedWhite:0.08,alpha:1)]
+ nonisolated static let noteStyle: [NSAttributedString.Key: Any] = [.font:NSFont.systemFont(ofSize:17),.foregroundColor:NSColor(calibratedWhite:0.08,alpha:1)]
  struct NoteLayout { var canvas: NSSize; var panel: CGFloat; var rows: [(mark: Mark, height: CGFloat)] }
  func noteLayout(_ size: NSSize, marks: [Mark]) -> NoteLayout {
+  Self.makeNoteLayout(size,marks:marks)
+ }
+ nonisolated static func makeNoteLayout(_ size: NSSize, marks: [Mark]) -> NoteLayout {
   let noted = marks.filter { $0.tool == "number.circle" && !$0.note.isEmpty }.sorted { (Int($0.text) ?? 0) < (Int($1.text) ?? 0) }
   guard !noted.isEmpty else { return NoteLayout(canvas:size,panel:0,rows:[]) }
   // As wide as the longest note needs, within limits; longer notes wrap.
@@ -664,7 +870,7 @@ final class GlobalShortcuts {
  func cachedLayout(_ size: NSSize, marks: [Mark]) -> NoteLayout {
   let notes = marks.filter { $0.tool == "number.circle" && !$0.note.isEmpty }
   if let cache = layoutCache, cache.size == size, cache.notes.count == notes.count,
-     zip(cache.notes,notes).allSatisfy({ $0.note == $1.note && $0.text == $1.text && $0.tint == $1.tint && $0.id == $1.id }) {
+     cache.notes == notes {
    return cache.layout
   }
   let layout = noteLayout(size,marks:notes)
@@ -706,14 +912,23 @@ final class GlobalShortcuts {
   let cache = RenderCache(image); renderCache = cache; return cache
  }
  // Clear History drops every capture at once; nothing drawn for them may outlive it.
- func resetRenderCaches() { thumbnails = [:]; renderCache = nil; layoutCache = nil; autoCopiedShot = nil }
+ func resetRenderCaches() {
+  thumbnails = [:]; renderCache = nil; layoutCache = nil; autoCopiedShot = nil
+  if !isPrivate { GalleryPreviewStore.shared.clear() }
+ }
  func render(_ im: NSImage, marks: [Mark], cache: RenderCache? = nil) -> NSImage {
   let bitmap = paint(im,marks:marks,cache:cache)
   let result = NSImage(size:bitmap.size); result.addRepresentation(bitmap); return result
  }
  func paint(_ im: NSImage, marks: [Mark], cache: RenderCache?, tiles: [CGRect] = []) -> NSBitmapImageRep {
+  let layout = cache == nil ? noteLayout(im.size,marks:marks) : cachedLayout(im.size,marks:marks)
+  return Self.paintBitmap(im,marks:marks,layout:layout,cache:cache,tiles:tiles)
+ }
+ // Background previews use private image and bitmap objects. Only editor calls
+ // pass a render cache, which never leaves the main actor.
+ nonisolated static func paintBitmap(_ im: NSImage, marks: [Mark], layout: NoteLayout,
+                                     cache: RenderCache? = nil, tiles: [CGRect] = []) -> NSBitmapImageRep {
  let size = im.size
- let layout = cache == nil ? noteLayout(size,marks:marks) : cachedLayout(size,marks:marks)
  let canvas = layout.canvas
  let lift = canvas.height-size.height
  let pixels = cache?.pixels ?? im.cgImage(forProposedRect:nil,context:nil,hints:nil)
@@ -772,17 +987,16 @@ final class GlobalShortcuts {
  let masks = marks.filter { $0.tool == "drop.halffull" }
  if !magnifiers.isEmpty {
   let privacy = marks.filter { ["aqi.medium","squareshape.split.3x3","drop.halffull","rectangle.fill"].contains($0.tool) }
-  let source = privacy.isEmpty ? im : render(im,marks:privacy)
-  let bounds = CGRect(x:0,y:lift,width:size.width,height:size.height)
-  // Badges can deliberately point into a close-up. Never chase a dragged badge.
-  var avoiding = marks.filter { $0.tool != "number.circle" }.map { mark -> CGRect in
-   let r = MarkGeometry(mark:mark,image:size).bounds
-   return CGRect(x:r.minX,y:bounds.maxY-r.maxY,width:r.width,height:r.height)
+  let source: NSImage
+  if privacy.isEmpty { source = im }
+  else {
+   source = NSImage(size:size)
+   source.addRepresentation(paintBitmap(im,marks:privacy,layout:makeNoteLayout(size,marks:privacy)))
   }
+  let bounds = CGRect(x:0,y:lift,width:size.width,height:size.height)
+  let positions = Magnifier.layout(marks,in:bounds)
   for mark in magnifiers {
-   if let inset = Magnifier.draw(source:source,region:area(mark),bounds:bounds,avoiding:avoiding,tint:mark.tint) {
-    avoiding.append(inset)
-   }
+   Magnifier.draw(source:source,region:area(mark),bounds:bounds,avoiding:[],tint:mark.tint,position:positions[mark.id])
   }
  }
  // Keep the badge visible on both the original detail and its enlargement.
@@ -805,7 +1019,7 @@ final class GlobalShortcuts {
  return bitmap
  }
  // Darkens part of the capture except the spotlit areas. The holes are cleared inside a transparency layer, so overlapping areas make one clean hole.
- func dim(_ bounds: NSRect, except holes: [NSRect], alpha: CGFloat) {
+ nonisolated private static func dim(_ bounds: NSRect, except holes: [NSRect], alpha: CGFloat) {
   guard alpha > 0, let cg = NSGraphicsContext.current?.cgContext else { return }
   cg.saveGState(); cg.clip(to:bounds); cg.beginTransparencyLayer(auxiliaryInfo:nil)
   cg.setFillColor(NSColor.black.withAlphaComponent(alpha).cgColor); cg.fill(bounds)
@@ -813,11 +1027,11 @@ final class GlobalShortcuts {
   cg.endTransparencyLayer(); cg.restoreGState()
  }
  // Line width (2 to 18) sets the opacity of the black over the rest of the capture, from 0.3 to 0.85. The default of 4 gives about 0.5.
- static func shade(_ width: CGFloat) -> CGFloat { 0.3+0.55*sqrt(min(1,max(0,(width-2)/16))) }
+ nonisolated static func shade(_ width: CGFloat) -> CGFloat { 0.3+0.55*sqrt(min(1,max(0,(width-2)/16))) }
  // Blur and Pixelate work on the capture's own pixels inside the area, clamped at its edges so nothing from outside bleeds in.
  // Line width sets the strength. The result is flattened into the copied or saved image like any other mark.
- static let effects = CIContext()
- func obscure(_ m: Mark, in r: NSRect, lift: CGFloat, density: CGFloat, source: CGImage?, cache: RenderCache?) {
+ nonisolated static let effects = CIContext()
+ nonisolated private static func obscure(_ m: Mark, in r: NSRect, lift: CGFloat, density: CGFloat, source: CGImage?, cache: RenderCache?) {
   guard let source, r.width >= 1, r.height >= 1 else { return }
   let input = CIImage(cgImage:source)
   let region = CGRect(x:r.minX*density,y:(r.minY-lift)*density,width:r.width*density,height:r.height*density).integral.intersection(input.extent)
@@ -835,7 +1049,7 @@ final class GlobalShortcuts {
   cache?.effects.setObject(result,forKey:key,cost:result.bytesPerRow*result.height)
   NSGraphicsContext.current?.cgContext.draw(result,in:destination)
  }
- func badge(_ m: Mark, center: CGPoint, diameter: CGFloat) {
+ nonisolated private static func badge(_ m: Mark, center: CGPoint, diameter: CGFloat) {
  let circle = NSBezierPath(ovalIn:NSRect(x:center.x-diameter/2,y:center.y-diameter/2,width:diameter,height:diameter))
  m.tint.setFill(); circle.fill()
  // White and yellow circles get a dark digit and a thin edge so they stay readable on any background.
@@ -846,7 +1060,7 @@ final class GlobalShortcuts {
  let size = (m.text as NSString).size(withAttributes:style)
  (m.text as NSString).draw(at:CGPoint(x:center.x-size.width/2,y:center.y-size.height/2),withAttributes:style)
  }
- static func textFont(_ m: Mark) -> NSFont { NSFont.boldSystemFont(ofSize:max(14,m.width*5)) }
+ nonisolated static func textFont(_ m: Mark) -> NSFont { NSFont.boldSystemFont(ofSize:max(14,m.width*5)) }
  // PNG keeps text and UI edges sharp and is what chat apps like Discord and Slack expect. The bitmap's point size is kept,
  // so Retina captures carry 144 dpi and paste at their on-screen size in apps that read it.
  // Synchronous encoding for callers that need the bytes at once (history files on its own queue, drag export).
@@ -874,7 +1088,7 @@ final class GlobalShortcuts {
  private func recordExport(_ id: UUID, to url: URL) {
   guard let i = shots.firstIndex(where: { $0.id == id }) else { return }
   shots[i].savedURL = url
-  historyChanged(shots[i])
+  historyChanged(shots[i],imageChanged:false)
  }
  @Published private(set) var savingCaptures = false
  var canSaveCurrentView: Bool {
@@ -884,6 +1098,7 @@ final class GlobalShortcuts {
   if section == "History" { saveSelectedCaptures() } else { save() }
  }
  func save() {
+  guard !isPrivate else { return }
   guard let im = flattened(), let id = selected else { return }
   let p = NSSavePanel(); p.allowedContentTypes = [.png]
   p.nameFieldStringValue = "Snapline-\(Int(Date().timeIntervalSince1970)).png"
@@ -969,23 +1184,33 @@ final class GlobalShortcuts {
   }
  }
  // Each clipboard action supersedes older work, including OCR.
- func copy(to pasteboard: NSPasteboard = .general, successMessage: String = "Copied to clipboard as PNG", completion: @escaping (Bool) -> Void = { _ in }) {
+ private func shareImage(region: CGRect?) -> NSImage? {
+  if let region { return flattenedRegion(region) }
+  return flattened()
+ }
+ func copy(to pasteboard: NSPasteboard = .general, region: CGRect? = nil, successMessage: String = "Copied to clipboard as PNG", completion: @escaping (Bool) -> Void = { _ in }) {
   let request = UUID(); clipboardRequest = request
-  guard let im = flattened() else { completion(false); return }
+  let stamp = pasteboard.changeCount
+  guard !isPrivate, let im = shareImage(region:region) else { completion(false); return }
+  if region != nil { markupAutoCopy = false }
   status = "Preparing PNG…"
   encode(im,deliver:{ $0 }) { result in
    guard self.clipboardRequest == request else { completion(false); return }
    guard case .success(let png) = result else { self.status = "Could not encode PNG"; completion(false); return }
+   guard pasteboard.changeCount == stamp else { self.status = "Clipboard changed. Copy cancelled."; completion(false); return }
    pasteboard.clearContents()
    let success = pasteboard.setData(png,forType:.png)
    self.status = success ? successMessage : "Clipboard unavailable. Your capture is still in history."
    completion(success)
   }
  }
- func pin() { guard let im=flattened() else{return};let w=NSWindow(contentRect:NSRect(x:100,y:100,width:480,height:320),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false);w.title="Pinned capture";w.level = .floating; let view=NSImageView();view.image=im;view.imageScaling = .scaleProportionallyUpOrDown;w.contentView=view;w.isReleasedWhenClosed=false;w.makeKeyAndOrderFront(nil);pins.append(w);status="Pinned above other windows" }
- func ocr() {
-  guard let im = image, let cg = resources(im).pixels else { return }
-  let token = UUID(); clipboardRequest = token
+ func pin() { guard !isPrivate, let im=flattened() else{return};let w=NSWindow(contentRect:NSRect(x:100,y:100,width:480,height:320),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false);w.title="Pinned capture";w.level = .floating; let view=NSImageView();view.image=im;view.imageScaling = .scaleProportionallyUpOrDown;w.contentView=view;w.isReleasedWhenClosed=false;w.makeKeyAndOrderFront(nil);pins.append(w);status="Pinned above other windows" }
+ func ocr(region: CGRect? = nil, completion: @escaping (Bool) -> Void = { _ in }) {
+  guard !isPrivate, let im = shareImage(region:region),
+        let cg = im.cgImage(forProposedRect:nil,context:nil,hints:nil) else { completion(false); return }
+  if region != nil { markupAutoCopy = false }
+  let token = UUID(), stamp = NSPasteboard.general.changeCount
+  clipboardRequest = token
   status = "Recognizing text…"
   DispatchQueue.global(qos:.userInitiated).async {
    let result = Result {
@@ -994,13 +1219,16 @@ final class GlobalShortcuts {
     return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator:"\n")
    }
    DispatchQueue.main.async {
-    guard self.clipboardRequest == token else { return }
+    guard self.clipboardRequest == token else { completion(false); return }
     switch result {
     case .success(let text):
+     guard !text.isEmpty else { self.status = "No text found"; completion(false); return }
+     guard NSPasteboard.general.changeCount == stamp else { self.status = "Clipboard changed. Copy cancelled."; completion(false); return }
      NSPasteboard.general.clearContents()
      let copied = NSPasteboard.general.setString(text,forType:.string)
-     self.status = !copied ? "Clipboard unavailable" : text.isEmpty ? "No text found" : "Recognized text copied"
-    case .failure(let error): self.status = error.localizedDescription
+     self.status = copied ? "Recognized text copied" : "Clipboard unavailable"
+     completion(copied)
+    case .failure(let error): self.status = error.localizedDescription; completion(false)
     }
    }
   }
@@ -1023,21 +1251,21 @@ let swatches: [(String, Color)] = [
  ("Black", Color(red:0.11,green:0.11,blue:0.118)), ("White", Color.white)
 ]
 let tools: [(icon: String, title: String, key: String, hint: String)] = [
- ("cursorarrow","Select","v","Click to select, drag to move, or drag a handle to resize. Delete removes the mark"),
- ("viewfinder","Find Element","e","Point and click or drag a region. Tab cycles targets. Return locks, then R outlines, M magnifies and N adds a note"),
+ ("cursorarrow","Select","v","Click a mark to edit it. Press E to select part of the screenshot"),
+ ("viewfinder","Find Element","e","Click an element or drag a box. Tab cycles targets. M magnifies a locked selection"),
  ("arrow.up.right","Arrow","a","Drag from the tail to the point"),
  ("rectangle","Rectangle","r","Drag to outline an area"),
  ("circle","Ellipse","o","Drag to circle an area"),
  ("line.diagonal","Line","l","Drag to draw a straight line"),
- ("rectangle.fill","Fill","f","Drag to cover an area with color"),
+ ("rectangle.fill","Filled Rectangle","f","Drag to cover an area with color"),
  ("highlighter","Highlight","h","Drag over what you want to stand out"),
- ("flashlight.on.fill","Spotlight","s","Drag around what matters to dim everything else. Line width sets how dark"),
- ("number.circle","Counter","n","Click to place the next number and type its note. Drag a number to move it; click it or its note to edit or delete it"),
+ ("flashlight.on.fill","Spotlight","s","Drag around what matters. Add more regions to keep them bright"),
+ ("number.circle","Note","n","Click to add a numbered note. Click a number or its note to edit it"),
  ("pencil","Draw","d","Drag to draw freehand"),
  ("textformat","Text","t","Click to add text. With Select, click the selected text again to edit it"),
- ("aqi.medium","Blur","b","Drag to blur an area. Line width sets the strength"),
- ("squareshape.split.3x3","Pixelate","p","Drag to pixelate an area. Line width sets the block size"),
- ("drop.halffull","Redact","x","Drag to black out an area for good")
+ ("aqi.medium","Blur","b","Drag to blur an area. Use Redact for sensitive details"),
+ ("squareshape.split.3x3","Pixelate","p","Drag to pixelate an area. Use Redact for sensitive details"),
+ ("drop.halffull","Redact","x","Drag to cover details in copies and exports. History keeps the original")
 ]
 // A tool's identifier is also its symbol, except Draw: a pencil reads as the highlighter at this size, so it shows the freehand squiggle Preview uses for Sketch.
 func toolSymbol(_ tool: String) -> String { tool == "pencil" ? "scribble" : tool }
@@ -1083,11 +1311,149 @@ struct SwatchGrid: View {
  }
 }
 
+// Each family keeps a direct button for the main tool. The menu exposes variants
+// without taking away their individual keys or changing stored tool identifiers.
+private struct ToolFamily: Identifiable {
+ let title: String
+ let primary: String
+ let variants: [String]
+ var id: String { primary }
+ var members: [String] { [primary] + variants }
+
+ init(_ title: String, _ primary: String, _ variants: String...) {
+  self.title = title; self.primary = primary; self.variants = variants
+ }
+
+ static let dock = [
+  ToolFamily("Selection","cursorarrow","viewfinder"),
+  ToolFamily("Arrows and Lines","arrow.up.right","line.diagonal"),
+  ToolFamily("Shapes","rectangle","circle","rectangle.fill"),
+  ToolFamily("Drawing","pencil","highlighter"),
+  ToolFamily("Text","textformat"),
+  ToolFamily("Note","number.circle"),
+  ToolFamily("Effects","flashlight.on.fill","aqi.medium","squareshape.split.3x3"),
+  ToolFamily("Redact","drop.halffull")
+ ]
+
+ // Only offer conversions that retain the original geometry and intent.
+ static func alternatives(for tool: String) -> [String] {
+  switch tool {
+  case "arrow.up.right","line.diagonal": return ["arrow.up.right","line.diagonal"]
+  case "rectangle","circle","rectangle.fill": return ["rectangle","circle","rectangle.fill"]
+  case "aqi.medium","squareshape.split.3x3": return ["aqi.medium","squareshape.split.3x3"]
+  default: return []
+  }
+ }
+}
+
+// The same stored width has different meanings in the renderer. Show the
+// rendered value instead of asking the user to adjust line width for a blur.
+private struct MarkStyleControls: View {
+ @ObservedObject var s: Studio
+ var quick = false
+ private var tool: String { s.activeMark?.tool ?? s.tool }
+ static func usesColor(_ tool: String) -> Bool {
+  !["cursorarrow","viewfinder","drop.halffull","flashlight.on.fill","aqi.medium","squareshape.split.3x3"].contains(tool)
+ }
+ private var adjustment: (title: String, value: String)? {
+  let width = s.styleWidth
+  switch tool {
+  case "textformat": return ("Text Size","\(Int(max(14,width*5))) pt")
+  case "number.circle":
+   guard let mark = s.activeMark else { return nil }
+   return ("Marker Size","\(Int(mark.badgeDiameter.rounded())) pt")
+  case "flashlight.on.fill": return ("Background Dimming","\(Int((Studio.shade(width)*100).rounded()))%")
+  case "aqi.medium": return ("Blur Radius","\(Int(width*3)) pt")
+  case "squareshape.split.3x3": return ("Block Size","\(Int(width*3)) pt")
+  case "arrow.up.right","line.diagonal","pencil","rectangle","circle": return ("Line Width","\(Int(width)) pt")
+  default: return nil
+  }
+ }
+ private var guidance: String? {
+  switch tool {
+  case "drop.halffull": return s.isPrivate ? "Review every mask before copying. The private original is discarded when you finish." : "Copies and exports have a solid black mask. The editable original stays in history."
+  case "aqi.medium","squareshape.split.3x3": return "Details may still be readable. Use Redact for private information."
+  case "flashlight.on.fill": return "Dimming applies to every spotlight in this capture."
+  case "cursorarrow": return "Select a mark to edit it, or find a button or label in the screenshot."
+  case "viewfinder": return "Click a target or drag a box, then choose an action. Tab cycles nested targets."
+  default: return nil
+  }
+ }
+ var body: some View {
+  if tool == "plus.magnifyingglass", let mark = s.activeMark {
+   Picker("Magnification",selection:Binding(get:{ mark.calloutZoom ?? 0 },set:{ value in
+    s.applyStyle { $0.calloutZoom = value == 0 ? nil : value }
+   })) {
+    Text("Automatic").tag(CGFloat.zero)
+    ForEach([1.5,2,3,4] as [CGFloat],id:\.self) { value in
+     Text(value.formatted() + "×").tag(value)
+    }
+   }
+   Text("Drag the close-up to reposition it. Zoom decreases if space is limited.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+   Button("Reset Position") { s.applyStyle { $0.calloutCenter = nil } }.disabled(mark.calloutCenter == nil)
+  }
+  let alternatives = ToolFamily.alternatives(for:tool)
+  if let mark = s.activeMark, !alternatives.isEmpty {
+   Picker("Style",selection:Binding(get:{ mark.tool },set:{ variant in
+    guard variant != mark.tool, s.activeMark == mark else { return }
+    var changed = mark
+    changed.tool = variant
+    s.chooseTool("cursorarrow")
+    s.commit(s.marks.replacingMark(with:changed))
+   })) {
+    ForEach(alternatives,id:\.self) { icon in
+     Text(tools.first { $0.icon == icon }?.title ?? icon).tag(icon)
+    }
+   }.labelsHidden().accessibilityLabel("Mark style")
+  }
+  if Self.usesColor(tool) {
+   if !quick { Text("Color").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
+   SwatchGrid(s:s,custom:!quick)
+  }
+  if let adjustment {
+   VStack(spacing:4) {
+    HStack {
+     Text(adjustment.title).fontWeight(.semibold)
+     Spacer()
+     Text(adjustment.value).monospacedDigit()
+    }.font(.caption).foregroundStyle(.secondary)
+    if tool == "number.circle", let mark = s.activeMark {
+     Slider(value:Binding(get:{ mark.badgeDiameter },set:{ value in
+      guard s.activeMark?.id == mark.id else { return }
+      s.applyStyle { $0.counterDiameter = value.rounded() }
+     }),in:8...max(96,mark.badgeDiameter))
+      .controlSize(.small).accessibilityLabel(adjustment.title).accessibilityValue(adjustment.value)
+    } else {
+     Slider(value:Binding(get:{ s.styleWidth },set:{ s.styleWidth = $0.rounded() }),in:2...18)
+      .controlSize(.small).accessibilityLabel(adjustment.title).accessibilityValue(adjustment.value)
+    }
+   }
+  }
+  if let guidance {
+   Text(guidance).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+  }
+  if !quick && tool == "cursorarrow" {
+   Button { s.chooseTool(ElementPicker.tool) } label: {
+    Label("Find Element",systemImage:"viewfinder").frame(maxWidth:.infinity)
+   }.help("Find Element (E)")
+  }
+ }
+}
+
 struct MarkActions: View {
  @ObservedObject var s: Studio
  var dismiss: () -> Void = {}
  var body: some View {
   if let mark = s.activeMark {
+   if !s.isPrivate, mark.supportsFeedback {
+    Button {
+     dismiss()
+     s.editFeedback(mark)
+    } label: { Label(mark.feedback == nil ? "Suggest Change" : "Edit Instruction",systemImage:"text.bubble").frame(maxWidth:.infinity) }
+   }
+   if let size = s.image?.size, let text = AgentFeedback.instruction(for:mark,size:size) {
+    Text(verbatim:text).font(.callout).fixedSize(horizontal:false,vertical:true).lineLimit(4)
+   }
    if mark.editsInline {
     Button {
      dismiss()
@@ -1108,10 +1474,14 @@ struct MarkActions: View {
 
 // MARK: Sidebar: capture history, with All Captures above it.
 struct SidebarView: View {
- @ObservedObject var s: Studio
+ let s: Studio
+ @ObservedObject var updates: SidebarUpdates
  @State private var renaming: UUID?
  @FocusState private var nameFocused: Bool
  var body: some View {
+  if !updates.collapsed { sidebarList }
+ }
+ private var sidebarList: some View {
   List(selection:Binding<String?>(get:{ s.section == "History" ? "all" : s.selected?.uuidString },set:{ pick in
    if pick == "all" { s.finishNote(); s.section = "History" } else if let id = pick.flatMap({ UUID(uuidString:$0) }) { s.select(id) }
   })) {
@@ -1132,7 +1502,10 @@ struct SidebarView: View {
  }
  func row(_ shot: Shot) -> some View {
   let content = HStack(spacing:8) {
-   Image(nsImage:s.thumbnail(shot)).resizable().interpolation(.high).aspectRatio(contentMode:.fit).frame(width:40,height:28).background(Color.primary.opacity(0.06))
+   GalleryThumbnail(shot:shot,nearby:{
+    guard let index = s.shots.firstIndex(where:{ $0.id == shot.id }) else { return [] }
+    return s.shots.neighbors(of:index)
+   }).frame(width:40,height:28).background(Color.primary.opacity(0.06))
     .clipShape(RoundedRectangle(cornerRadius:4,style:.continuous)).overlay(RoundedRectangle(cornerRadius:4,style:.continuous).strokeBorder(Color.primary.opacity(0.14),lineWidth:0.5))
    VStack(alignment:.leading,spacing:1) {
     if renaming == shot.id { TextField("Name",text:s.nameBinding(shot.id)).textFieldStyle(.plain).focused($nameFocused).onSubmit { renaming = nil }.onExitCommand { renaming = nil } }
@@ -1140,12 +1513,12 @@ struct SidebarView: View {
     Text(shot.date,style:.time).font(.caption).foregroundStyle(.secondary)
    }
    Spacer(minLength:0)
-   if shot.savedURL == nil { Circle().fill(Color.orange).frame(width:6,height:6).help("No PNG exported").accessibilityLabel("No PNG exported") }
   }.padding(.vertical,2).contentShape(Rectangle())
   return Group {
    if renaming == shot.id { content }
    else { content.onDrag { s.makeDragExport(shot.id)?.itemProvider() ?? NSItemProvider() } }
   }.contextMenu {
+   Button(shot.favorite ? "Remove from Favorites" : "Add to Favorites") { s.toggleFavorite(shot.id) }
    Button("Rename") { renaming = shot.id; DispatchQueue.main.async { nameFocused = true } }
    Button("Delete",role:.destructive) { s.remove(shot.id) }
   }
@@ -1153,7 +1526,7 @@ struct SidebarView: View {
 }
 
 struct ContentView: View {
- @StateObject var s=Studio.shared
+ @ObservedObject var s=Studio.shared
  var body: some View {
   Group { if s.section == "History" { history } else { workspace } }
   .frame(minWidth:600,minHeight:420)
@@ -1184,13 +1557,13 @@ struct ContentView: View {
    }
    if CommandLine.arguments.contains("--finder") { MenuBarFinder.shared.open() }
    if CommandLine.arguments.contains("--bar") { MenuBarShelf.shared.open(all:CommandLine.arguments.contains("--all")) }
-  }; if CommandLine.arguments.contains("--history") { s.section = "History" }; if CommandLine.arguments.contains("--settings") { s.showSettings(CommandLine.arguments.firstIndex(of:"--tab").flatMap { CommandLine.arguments.dropFirst($0+1).first }.flatMap(SettingsTab.init)) }; if CommandLine.arguments.contains("--self-test") { selfTest() }; screenshotIfNeeded()  }
+  }; if CommandLine.arguments.contains("--history") { s.section = "History" }; if CommandLine.arguments.contains("--settings") { s.showSettings(CommandLine.arguments.firstIndex(of:"--tab").flatMap { CommandLine.arguments.dropFirst($0+1).first }.flatMap(SettingsTab.init)) }; screenshotIfNeeded()  }
   .background(Group {
    Button(""){s.open()}.keyboardShortcut("o")
    Button(""){s.paste()}.keyboardShortcut("v")
    Button(""){s.saveCurrentView()}.keyboardShortcut("s").disabled(!s.canSaveCurrentView)
-   Button(""){s.undo()}.keyboardShortcut("z").disabled(s.undoStates.isEmpty)
-   Button(""){s.redo()}.keyboardShortcut("z",modifiers:[.command,.shift]).disabled(s.redoMarks.isEmpty)
+   Button(""){s.undo()}.keyboardShortcut("z").disabled(!s.canUndo)
+   Button(""){s.redo()}.keyboardShortcut("z",modifiers:[.command,.shift]).disabled(!s.canRedo)
    Button(""){s.settings = true}.keyboardShortcut(",")
   }.hidden())
  }
@@ -1199,23 +1572,24 @@ struct ContentView: View {
  var workspace: some View {
   HStack(spacing:0) {
    VStack(spacing:0) { stageView.frame(maxWidth:.infinity,maxHeight:.infinity); Divider(); statusBar }
-   if s.inspector { Divider(); inspector.frame(width:250).background(windowBackground) }
+   if s.inspector && s.image != nil && !s.focusMode { Divider(); inspector.frame(width:250).background(windowBackground) }
   }
  }
  var stageView: some View {
   ZStack {
    stageColor
-   if s.image != nil { MarkupCanvas(s:s).padding(.horizontal,36).padding(.top,32).padding(.bottom,84) } else { emptyStage }
+   if s.image != nil { NotesStage(s:s) { EditorViewport(s:s) }.padding(.horizontal,24).padding(.top,42).padding(.bottom,84) } else { emptyStage }
   }
   .overlay(alignment:.bottom) { if s.image != nil { ToolDock(s:s).padding(.bottom,18) } }
-  .counterNoteEditor(s,bottomInset:64)
+  .feedbackEditor(s)
   .clipped()
   .onDrop(of:[.fileURL],isTargeted:nil){providers in guard let p=providers.first else{return false};_ = p.loadObject(ofClass:URL.self){url,_ in if let url {Task{@MainActor in s.load(url)}}};return true}
  }
  var emptyStage: some View {
-  Placeholder(symbol:"camera.viewfinder",title:"No Capture",message:"Capture part of your screen, paste an image,\nor drop a file here.") {
+  Placeholder(symbol:"camera.viewfinder",title:"Take your first screenshot",message:"Capture part of your screen, paste an image,\nor drop a file here.") {
    HStack(spacing:10) {
     Button("Capture Area") { s.capture("Area") }.buttonStyle(.borderedProminent).disabled(s.capturing)
+    Button("Private Area…") { s.perform("PrivateArea") }.help("Review before copying. The original stays out of history.")
     Button("Open Image…") { s.open() }
    }.controlSize(.large).padding(.top,18)
    HStack(spacing:20) {
@@ -1238,27 +1612,20 @@ struct ContentView: View {
  var inspector: some View {
   ScrollView {
    VStack(alignment:.leading,spacing:14) {
-    group("Color") { SwatchGrid(s:s) }
-    group("Line Width") {
-     HStack(spacing:8) {
-      Slider(value:Binding(get:{ s.styleWidth },set:{ s.styleWidth = $0.rounded() }),in:2...18).controlSize(.small).accessibilityLabel("Line Width")
-      Text("\(Int(s.styleWidth)) pt").font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).frame(width:32,alignment:.trailing)
+    MarkStyleControls(s:s)
+    if s.activeMark != nil {
+     Divider()
+     group("Selection") {
+      MarkActions(s:s)
+      if s.tool != "cursorarrow" {
+       Button("Move or Resize") { s.chooseTool("cursorarrow") }.help("Select (V)")
+      }
      }
-    }
-    Divider()
-    group("Selection") {
-     MarkActions(s:s)
-     Text(s.tool == "cursorarrow" && s.activeMark != nil ? "Drag the mark to move it. Drag a handle to resize." : s.tool == "drop.halffull" ? "Redaction is burned into the copied and saved image. It cannot be recovered from the file." : ["aqi.medium","squareshape.split.3x3"].contains(s.tool) ? "Line width sets the strength. For passwords or personal details, Redact is the only option that cannot be undone by sharpening." : s.tool == "flashlight.on.fill" ? "Line width sets how dark the rest of the capture gets. Drag again to light up more areas; other marks stay at full brightness." : "Choose Select (V) to move or resize a mark.")
-      .font(.system(size:11)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-    }
-    Divider()
-    group("Timer") {
-     Picker("Capture Mode",selection:$s.settingsMode) { Text("Area").tag("Area"); Text("Window").tag("Window"); Text("Screen").tag("Fullscreen") }.pickerStyle(.segmented).labelsHidden()
-     HStack { Text("Delay"); Spacer(); Picker("Delay",selection:s.modeBinding(\.delay)) { Text("None").tag(0); Text("3 Seconds").tag(3); Text("5 Seconds").tag(5); Text("10 Seconds").tag(10) }.labelsHidden().fixedSize() }
     }
     Divider()
     group("Image") {
      Button { s.ocr() } label: { Label("Copy Text",systemImage:"text.viewfinder").frame(maxWidth:.infinity) }.help("Recognize the text in this capture and copy it")
+     Button { s.previewFeedback() } label: { Label("Preview Agent Feedback",systemImage:"text.bubble").frame(maxWidth:.infinity) }
      Button { s.pin() } label: { Label("Pin Above Windows",systemImage:"pin").frame(maxWidth:.infinity) }.help("Keep this capture floating above other windows")
     }.disabled(s.image == nil)
     if let url = s.savedURL {
@@ -1275,32 +1642,57 @@ struct ContentView: View {
 
  // MARK: All Captures
  var history: some View {
-  let shown = s.visibleCaptures
+  let listing = s.galleryListing
+  let shown = listing.captures
   return Group {
    if s.shots.isEmpty {
     Placeholder(symbol:"photo.on.rectangle.angled",title:"No Captures",message:"Take a capture or open an image, and it shows up here.") {
      Button("Capture Area") { s.capture("Area") }.buttonStyle(.borderedProminent).controlSize(.large).disabled(s.capturing).padding(.top,18)
     }
    } else if shown.isEmpty {
-    Placeholder(symbol:"magnifyingglass",title:"No Results for “\(s.search)”",message:"Search looks at capture names.") { EmptyView() }
+    if let progress = s.searchProgress {
+     ProgressView(progress)
+    } else {
+     Placeholder(symbol:"magnifyingglass",title:s.search.isEmpty ? "No Matching Captures" : "No Results for “\(s.search)”",message:"Try another filter, capture name, note or phrase from the image.") { EmptyView() }
+    }
    } else {
     ScrollView {
-     LazyVGrid(columns:[GridItem(.adaptive(minimum:200),spacing:20)],spacing:24) { ForEach(shown) { historyCard($0) } }.padding(24)
-     Text(s.historyRetention == .untilQuit ? "Captures in history are cleared when you quit." : "Choose how long captures stay in Settings > General.").font(.system(size:11)).foregroundStyle(.secondary).padding(.bottom,20)
+     LazyVStack(alignment:.leading,spacing:16) {
+      ForEach(listing.days,id:\.self) { day in
+       Text(Calendar.current.isDateInToday(day) ? "Today" : Calendar.current.isDateInYesterday(day) ? "Yesterday" : day.formatted(date:.long,time:.omitted)).font(.headline)
+       LazyVGrid(columns:[GridItem(.adaptive(minimum:200),spacing:20)],spacing:24) {
+        ForEach(listing.groups[day] ?? []) { historyCard($0,listing:listing) }
+       }.padding(.bottom,12)
+      }
+     }.padding(24)
+     Button { s.showSettings(.general) } label: {
+      HStack(spacing:4) {
+       Text("Keep Captures").foregroundStyle(.secondary)
+       Text(s.historyRetention.rawValue)
+       Image(systemName:"chevron.right").font(.caption2)
+      }
+     }.buttonStyle(.link).font(.caption).help("Change capture history settings").padding(.bottom,20)
     }
    }
   }
   .frame(maxWidth:.infinity,maxHeight:.infinity).background(fieldBackground)
+  .safeAreaInset(edge:.top,spacing:0) {
+   if !s.shots.isEmpty { GalleryFilters(s:s,listing:listing) }
+  }
+  .sheet(item:$s.reviewPair) { pair in RevisionReview(s:s,pair:pair) }
   .safeAreaInset(edge:.bottom,spacing:0) {
    VStack(spacing:0) {
     Divider()
     HStack(spacing:12) {
-     Text(s.status).lineLimit(1).truncationMode(.tail).help(s.status)
+     Text(s.searchProgress ?? s.status).lineLimit(1).truncationMode(.tail).help(s.searchProgress ?? s.status)
       .font(.system(size:11)).foregroundStyle(.secondary)
      Spacer(minLength:8)
      if !shown.isEmpty {
       if !s.captureSelection.isEmpty {
        Text("\(s.captureSelection.count) selected").monospacedDigit().foregroundStyle(.secondary)
+       if s.captureSelection.count == 2 {
+        Button("Compare") { s.reviewPair = ReviewPair(s.shots.filter { s.captureSelection.contains($0.id) }) }
+       }
        Button("Add to Stack") { s.addSelectionToStack() }
        Button("Clear Selection") { s.clearCaptureSelection() }
       }
@@ -1314,12 +1706,12 @@ struct ContentView: View {
    }
   }
  }
- func historyCard(_ shot: Shot) -> some View {
+ func historyCard(_ shot: Shot, listing: GalleryListing) -> some View {
   let on = s.captureSelection.contains(shot.id)
   return VStack(alignment:.leading,spacing:8) {
    ZStack(alignment:.topTrailing) {
     Button { s.select(shot.id) } label: {
-     Image(nsImage:s.thumbnail(shot)).resizable().interpolation(.high).aspectRatio(contentMode:.fit).shadow(color:.black.opacity(0.18),radius:3,y:1).padding(12).frame(height:150).frame(maxWidth:.infinity)
+     GalleryThumbnail(shot:shot,nearby:{ listing.nearby(shot.id) }).shadow(color:.black.opacity(0.18),radius:3,y:1).padding(12).frame(height:150).frame(maxWidth:.infinity)
       .background(Color.primary.opacity(0.05),in:RoundedRectangle(cornerRadius:10,style:.continuous))
       .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(on ? Color.accentColor : Color.clear,lineWidth:3)).contentShape(Rectangle())
     }.buttonStyle(.plain)
@@ -1334,10 +1726,19 @@ struct ContentView: View {
      .padding(4).background(.regularMaterial,in:RoundedRectangle(cornerRadius:5)).padding(8)
    }
    VStack(alignment:.leading,spacing:2) {
-    TextField("Name",text:s.nameBinding(shot.id)).textFieldStyle(.plain).font(.system(size:13,weight:.medium)).help("Click to rename")
-    (Text(shot.date,style:.time) + Text(verbatim:"  ·  \(Int(shot.size.width)) × \(Int(shot.size.height))" + (shot.savedURL == nil ? "  ·  No PNG" : ""))).font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+    HStack(spacing:4) {
+     TextField("Name",text:s.nameBinding(shot.id)).textFieldStyle(.plain).font(.system(size:13,weight:.medium)).help("Click to rename")
+     FavoriteButton(s:s,shot:shot)
+    }
+    if !s.search.isEmpty, let excerpt = s.historySearch.snippet(shot.id,query:s.search) {
+     Text(verbatim:excerpt).font(.caption).lineLimit(2).help(excerpt)
+    }
+    (Text(verbatim:shot.activeApp.map { $0 + "  ·  " } ?? "") + Text(shot.date,style:.time) + Text(verbatim:"  ·  \(Int(shot.size.width)) × \(Int(shot.size.height))")).font(.system(size:11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
    }.padding(.horizontal,4)
-  }.contextMenu { Button("Delete",role:.destructive){ s.remove(shot.id) } }
+  }.contextMenu {
+   Button(shot.favorite ? "Remove from Favorites" : "Add to Favorites") { s.toggleFavorite(shot.id) }
+   Button("Delete",role:.destructive){ s.remove(shot.id) }
+  }
  }
 
 }
@@ -1355,6 +1756,21 @@ struct ContentView: View {
  private var size = NSSize.zero
  private var committed: [Tile] = []
  private var frame: [Tile] = []
+
+ // A fresh crop already has everything the user should see. Use it as one
+ // image, without allocating an export bitmap or copying Retina pixels.
+ func display(_ studio: Studio, image: NSImage, live: Mark?) -> (tiles: [Tile], extent: CGSize) {
+  guard !studio.marks.isEmpty || live != nil else {
+   if source != nil {
+    source = nil; marks = []; self.live = nil; committed = []; frame = []; size = .zero
+   }
+   return ([Tile(id:0,rect:CGRect(origin:.zero,size:image.size),image:image)],image.size)
+  }
+  let (canvas,tiles) = update(studio,image:image,marks:studio.canvasMarks,live:live?.withoutNote)
+  let density = studio.resources(image).density
+  return (tiles,CGSize(width:(canvas.width*density).rounded(),height:(canvas.height*density).rounded()))
+ }
+
  func update(_ studio: Studio, image: NSImage, marks: [Mark], live: Mark?) -> (NSSize, [Tile]) {
   let changed = source !== image || self.marks != marks
   if !changed && self.live == live { return (size,frame) }
@@ -1441,119 +1857,24 @@ private struct DeleteInlineMark: View {
  }
 }
 
-private struct CounterNoteAnchor: PreferenceKey {
- struct Position {
-  let bounds: Anchor<CGRect>
-  let offset: CGPoint
+// A change of note focus only changes the overlays. Leave the image views alone.
+private struct CanvasTiles: View, Equatable {
+ let tiles: [CanvasRaster.Tile]
+ let size: CGSize
+ let pixelWidth: CGFloat
+ let pixelHeight: CGFloat
+ static func == (lhs: Self, rhs: Self) -> Bool {
+  lhs.size == rhs.size && lhs.pixelWidth == rhs.pixelWidth && lhs.pixelHeight == rhs.pixelHeight &&
+   lhs.tiles.count == rhs.tiles.count && zip(lhs.tiles,rhs.tiles).allSatisfy { $0.image === $1.image && $0.rect == $1.rect }
  }
- typealias Value = Position?
- static let defaultValue: Value = nil
- static func reduce(value: inout Value, nextValue: () -> Value) { value = nextValue() ?? value }
-}
-
-// Place the growing field within the workspace, even when the capture itself is small.
-private struct CounterNotePlacement: Layout {
- let origin: CGPoint
- let bottomInset: CGFloat
- func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-  proposal.replacingUnspecifiedDimensions()
- }
- func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-  guard let field = subviews.first else { return }
-  let size = field.sizeThatFits(.unspecified)
-  let x = min(max(bounds.minX+12,origin.x),max(bounds.minX+12,bounds.maxX-12-size.width))
-  let y = min(max(bounds.minY+12,origin.y),max(bounds.minY+12,bounds.maxY-bottomInset-size.height))
-  field.place(at:CGPoint(x:x,y:y),anchor:.topLeading,proposal:ProposedViewSize(size))
- }
-}
-
-private struct CounterNoteTextView: NSViewRepresentable {
- @Binding var text: String
- let submit: () -> Void
- let cancel: () -> Void
- static let font = NSFont.systemFont(ofSize:13)
-
- final class Coordinator: NSObject, NSTextViewDelegate {
-  var editor: CounterNoteTextView
-  init(_ editor: CounterNoteTextView) { self.editor = editor }
-  func textDidChange(_ notification: Notification) {
-   if let field = notification.object as? NSTextView { editor.text = field.string }
-  }
-  func textView(_ textView: NSTextView, doCommandBy command: Selector) -> Bool {
-   guard !textView.hasMarkedText() else { return false }
-   switch command {
-   case #selector(NSResponder.insertNewline(_:)): editor.submit(); return true
-   case #selector(NSResponder.cancelOperation(_:)): editor.cancel(); return true
-   default: return false
-   }
-  }
- }
-
- func makeCoordinator() -> Coordinator { Coordinator(self) }
- func makeNSView(context: Context) -> NSScrollView {
-  let scroll = NSTextView.scrollableTextView()
-  scroll.drawsBackground = false
-  scroll.autohidesScrollers = true
-  let field = scroll.documentView as! NSTextView
-  field.drawsBackground = false
-  field.isRichText = false
-  field.font = Self.font
-  field.textContainerInset = .zero
-  field.delegate = context.coordinator
-  field.setAccessibilityLabel("Note")
-  DispatchQueue.main.async { field.window?.makeFirstResponder(field) }
-  return scroll
- }
- func updateNSView(_ scroll: NSScrollView, context: Context) {
-  context.coordinator.editor = self
-  if let field = scroll.documentView as? NSTextView, field.string != text { field.string = text }
- }
-}
-
-private struct CounterNoteField: View {
- @ObservedObject var s: Studio
- let width: CGFloat
- let maxHeight: CGFloat
-
- private var height: CGFloat {
-  // Match the editor's width after its padding and the text container's line fragment padding.
-  let size = CGSize(width:max(1,width-18),height:.greatestFiniteMagnitude)
-  let text = (s.noteDraft + " ") as NSString
-  let bounds = text.boundingRect(with:size,options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:CounterNoteTextView.font])
-  return min(maxHeight,max(30,ceil(bounds.height)+14))
- }
-
  var body: some View {
-  HStack(alignment:.top,spacing:6) {
-   CounterNoteTextView(text:$s.noteDraft,submit:{ s.finishNote() },cancel:{ s.finishNote(save:false) })
-    .padding(4).frame(width:width,height:height)
-    .background(fieldBackground,in:RoundedRectangle(cornerRadius:8,style:.continuous))
-    .overlay(alignment:.topLeading) {
-     if s.noteDraft.isEmpty {
-      Text("Note").font(Font(CounterNoteTextView.font)).foregroundStyle(.secondary)
-       .padding(.leading,9).padding(.top,7).allowsHitTesting(false).accessibilityHidden(true)
-     }
-    }.overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(Color.accentColor.opacity(0.7),lineWidth:2.5))
-   DeleteInlineMark(s:s,title:"Delete this number and its note")
-  }.shadow(color:.black.opacity(0.2),radius:8,y:3)
- }
-}
-
-private extension View {
- func counterNoteEditor(_ studio: Studio, bottomInset: CGFloat) -> some View {
-  overlayPreferenceValue(CounterNoteAnchor.self) { anchor in
-   if let anchor, let id = studio.editingNote {
-    GeometryReader { g in
-     let rect = g[anchor.bounds]
-     let origin = CGPoint(x:rect.minX+anchor.offset.x,y:rect.minY+anchor.offset.y)
-     let width = min(384,max(1,g.size.width-60))
-     let maxHeight = min(288,max(30,g.size.height-bottomInset-12))
-     CounterNotePlacement(origin:origin,bottomInset:bottomInset) {
-      CounterNoteField(s:studio,width:width,maxHeight:maxHeight).id(id)
-     }
-    }
+  ZStack(alignment:.topLeading) {
+   ForEach(tiles) { tile in
+    let x = size.width/pixelWidth, y = size.height/pixelHeight
+    Image(nsImage:tile.image).resizable().frame(width:tile.rect.width*x,height:tile.rect.height*y)
+     .offset(x:tile.rect.minX*x,y:(pixelHeight-tile.rect.maxY)*y)
    }
-  }
+  }.frame(width:size.width,height:size.height,alignment:.topLeading).compositingGroup()
  }
 }
 
@@ -1561,10 +1882,12 @@ private extension View {
 struct MarkupCanvas: View {
  @ObservedObject var s: Studio
  private enum Interaction {
-  case draw, edit(Mark, MarkGeometry.Handle?, editOnClick: Bool = false), note(Mark), background
+  case callout(Mark,CGPoint)
+  case draw, edit(Mark, MarkGeometry.Handle?, editOnClick: Bool = false), background
  }
  @State private var interaction: Interaction?
  @State private var raster = CanvasRaster()
+ @State private var guides = MarkAlignment.Guides()
  @State private var draft: Mark?
  @FocusState private var noteFocused: Bool
 
@@ -1599,30 +1922,42 @@ struct MarkupCanvas: View {
  }
 
  private func begin(at viewPoint: CGPoint, image: CGSize, scale: CGSize) -> Interaction {
-  s.finishNote()
-  let point = CGPoint(x:viewPoint.x/scale.width,y:viewPoint.y/scale.height)
   if s.tool == ElementPicker.tool { return .background }
+  let point = CGPoint(x:viewPoint.x/scale.width,y:viewPoint.y/scale.height)
+  // Focus the row on mouse-down, without first selecting a resizable object.
+  if s.tool == "cursorarrow" || s.tool == "number.circle",
+     let badge = s.badge(at:point,tolerance:5/min(scale.width,scale.height)) {
+   s.beginNote(badge)
+   return .edit(badge,nil)
+  }
+  s.finishNote()
   if s.tool == "cursorarrow", let mark = s.activeMark {
    let geometry = MarkGeometry(mark:mark,image:image)
    let handles = handlePoints(geometry,scale:scale)
    let nearest = handles.min { hypot($0.1.x-viewPoint.x,$0.1.y-viewPoint.y) < hypot($1.1.x-viewPoint.x,$1.1.y-viewPoint.y) }
    if let (handle, center) = nearest, hypot(center.x-viewPoint.x,center.y-viewPoint.y) <= 7 { return .edit(mark,handle) }
   }
-  if point.x > image.width, let id = s.numberedNote(at:point), let mark = s.marks.first(where: { $0.id == id }) { return .note(mark) }
   guard CGRect(origin:.zero,size:image).contains(point) else {
    if s.tool == "cursorarrow" { s.selectedMark = nil }
    return .background
   }
   if s.tool == "cursorarrow" {
    let mark = s.marks.mark(at:point,in:image,tolerance:5/min(scale.width,scale.height))
+   if mark?.tool != "number.circle", mark?.tool != "drop.halffull",
+      s.marks.contains(where:{ $0.tool == "plus.magnifyingglass" }) {
+    let boxes = Magnifier.layout(s.marks,in:CGRect(origin:.zero,size:image))
+    let p = CGPoint(x:point.x,y:image.height-point.y)
+    for lens in s.marks.reversed() {
+     if let box = boxes[lens.id], box.contains(p) {
+      s.selectedMark = lens.id
+      return .callout(lens,CGPoint(x:box.midX,y:image.height-box.midY))
+     }
+    }
+   }
    let alreadySelected = mark?.id == s.selectedMark
    s.selectedMark = mark?.id
-   if let mark { return .edit(mark,nil,editOnClick:alreadySelected) }
+   if let mark { return .edit(mark,nil,editOnClick:alreadySelected || mark.tool == "number.circle") }
    return .background
-  }
-  if s.tool == "number.circle", let id = s.numberedNote(at:point), let mark = s.marks.first(where: { $0.id == id }) {
-   s.selectedMark = id
-   return .edit(mark,nil,editOnClick:true)
   }
   let anchor = unitPoint(viewPoint,image:image,scale:scale)
   let text = s.tool == "number.circle" ? String(s.marks.filter { $0.tool == "number.circle" }.count+1) : ""
@@ -1635,15 +1970,29 @@ struct MarkupCanvas: View {
  }
 
  private func update(_ gesture: DragGesture.Value, interaction: Interaction, image: CGSize, scale: CGSize) {
+  func align(_ mark: Mark, _ operation: MarkAlignment.Operation) {
+   let bypass = s.isPrivate || NSEvent.modifierFlags.contains(.command) ||
+    hypot(gesture.translation.width,gesture.translation.height) < 3
+   let result = MarkAlignment.snap(mark,operation:operation,among:s.marks,image:image,scale:scale,bypass:bypass)
+   if guides != result.guides { guides = result.guides }
+   draft = result.mark
+  }
   switch interaction {
+  case let .callout(mark,center):
+   var moved = mark
+   moved.calloutCenter = CGPoint(x:(center.x+gesture.translation.width/scale.width)/image.width,
+                                 y:(center.y+gesture.translation.height/scale.height)/image.height)
+   draft = moved
   case let .edit(mark,handle,_):
+   guard hypot(gesture.translation.width,gesture.translation.height) >= 3 else { draft = nil; return }
    let geometry = MarkGeometry(mark:mark,image:image)
    if let handle {
-    draft = geometry.resized(handle,by:CGSize(width:gesture.translation.width/scale.width,height:gesture.translation.height/scale.height))
+    let resized = geometry.resized(handle,by:CGSize(width:gesture.translation.width/scale.width,height:gesture.translation.height/scale.height))
+    align(resized,.endpoint(handle))
    } else {
     let a = unitPoint(gesture.startLocation,image:image,scale:scale)
     let b = unitPoint(gesture.location,image:image,scale:scale)
-    draft = geometry.moved(by:CGSize(width:(b.x-a.x)*image.width,height:(b.y-a.y)*image.height))
+    align(geometry.moved(by:CGSize(width:(b.x-a.x)*image.width,height:(b.y-a.y)*image.height)),.move)
    }
   case .draw:
    guard var mark = draft else { return }
@@ -1651,18 +2000,22 @@ struct MarkupCanvas: View {
    mark.end = point
    if mark.tool == "number.circle" { mark.start = point }
    if mark.tool == "pencil", mark.points.last != point { mark.points.append(point) }
-   draft = mark
-  case .note, .background: break
+   if mark.editsInline { draft = mark }
+   else { align(mark,.endpoint(.end)) }
+  case .background: break
   }
  }
 
  private func end(_ gesture: DragGesture.Value, image: CGSize, scale: CGSize) {
-  defer { draft = nil; interaction = nil }
+  defer { draft = nil; interaction = nil; guides = MarkAlignment.Guides() }
   guard let interaction else { return }
-  NSApp.keyWindow?.makeFirstResponder(nil)
+  if s.editingNote == nil { NSApp.keyWindow?.makeFirstResponder(nil) }
   update(gesture,interaction:interaction,image:image,scale:scale)
   switch interaction {
-  case let .note(mark): s.beginNote(mark)
+  case let .callout(original,_):
+   if let draft, s.activeMark == original, hypot(gesture.translation.width,gesture.translation.height) >= 3 {
+    s.commit(s.marks.replacingMark(with:draft))
+   }
   case let .edit(original,_,editOnClick):
    if hypot(gesture.translation.width,gesture.translation.height) >= 3 {
     if let draft, draft != original, s.activeMark == original { s.commit(s.marks.replacingMark(with:draft)) }
@@ -1679,35 +2032,38 @@ struct MarkupCanvas: View {
  var body: some View {
   if let image=s.image {
     let live = draft ?? s.noteBeingEdited
-    let (canvas, tiles) = raster.update(s,image:image,marks:s.marks,live:live)
-    let density = s.resources(image).density
-    let pixelWidth = (canvas.width*density).rounded(), pixelHeight = (canvas.height*density).rounded()
+    let frame = raster.display(s,image:image,live:live)
     GeometryReader { g in
-    // The image occupies the top-left of the canvas; any notes column sits to its right.
-    let iw = g.size.width*image.size.width/max(1,canvas.width), ih = g.size.height*image.size.height/max(1,canvas.height)
-    ZStack(alignment:.topLeading) {
-     ForEach(tiles) { tile in
-      let x = g.size.width/pixelWidth, y = g.size.height/pixelHeight
-      Image(nsImage:tile.image).resizable().frame(width:tile.rect.width*x,height:tile.rect.height*y)
-       .offset(x:tile.rect.minX*x,y:(pixelHeight-tile.rect.maxY)*y)
-     }
-    }.frame(width:g.size.width,height:g.size.height,alignment:.topLeading).compositingGroup()
+    let iw = g.size.width, ih = g.size.height
+    CanvasTiles(tiles:frame.tiles,size:g.size,pixelWidth:frame.extent.width,pixelHeight:frame.extent.height).equatable()
     .overlay(alignment:.topLeading) {
      if s.editingNote == nil, let mark = s.activeMark, draft == nil || draft?.id == mark.id {
       selection(draft ?? mark,image:image.size,scale:CGSize(width:iw/image.size.width,height:ih/image.size.height))
      }
     }
-    .anchorPreference(key:CounterNoteAnchor.self,value:.bounds) { bounds in
-     guard let mark = s.activeMark, mark.id == s.editingNote, mark.tool == "number.circle" else { return nil }
-     let radius = mark.badgeDiameter/2*iw/image.size.width
-     let offset = CGPoint(x:mark.start.x*iw+radius+10,y:mark.start.y*ih-15)
-     return CounterNoteAnchor.Position(bounds:bounds,offset:offset)
+    .overlay(alignment:.topLeading) {
+     if draft != nil, guides != MarkAlignment.Guides() {
+      AlignmentGuides(guides:guides,image:image.size,scale:CGSize(width:iw/image.size.width,height:ih/image.size.height))
+     }
+    }
+    .onContinuousHover { phase in
+     guard s.tool != ElementPicker.tool else { return }
+     if case .active(let point) = phase, iw > 0, ih > 0, interaction == nil {
+      let id = s.badge(at:CGPoint(x:point.x*image.size.width/iw,y:point.y*image.size.height/ih),tolerance:5*image.size.width/iw)?.id
+      if s.hoveredNumber != id { s.hoveredNumber = id }
+     } else if s.hoveredNumber != nil { s.hoveredNumber = nil }
+    }
+    .overlay(alignment:.topLeading) {
+     if draft == nil {
+      NumberHighlight(hover:s.noteHover,editing:s.editingNote,marks:s.marks,
+                      size:CGSize(width:iw,height:ih),scale:iw/image.size.width)
+     }
     }
     .overlay(alignment:.topLeading) { if let mark = s.activeMark, mark.id == s.editingNote, mark.tool == "textformat" {
      let scale = iw/image.size.width
      // A text field with the system's focus ring look, and the way to remove the mark right beside it.
      HStack(spacing:6) {
-      TextField("Text",text:$s.noteDraft).textFieldStyle(.plain).font(.system(size:13)).focused($noteFocused)
+      TextField("Text",text:$s.textDraft).textFieldStyle(.plain).font(.system(size:13)).focused($noteFocused)
        .onSubmit { s.finishNote() }.onExitCommand { s.finishNote(save:false) }
        .padding(.horizontal,9).frame(width:230,height:30).background(fieldBackground,in:RoundedRectangle(cornerRadius:8,style:.continuous))
        .overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(Color.accentColor.opacity(0.7),lineWidth:2.5))
@@ -1726,10 +2082,10 @@ struct MarkupCanvas: View {
     })
     .overlay(alignment:.topLeading) {
      if s.tool == ElementPicker.tool {
-      ElementOverlay(studio:s,picker:s.elements,size:CGSize(width:iw,height:ih))
+      ElementOverlay(studio:s,picker:s.elements,hover:s.noteHover,size:CGSize(width:iw,height:ih))
      }
     }
-   }.aspectRatio(canvas.width / max(1,canvas.height), contentMode: .fit).overlay(Rectangle().strokeBorder(Color.black.opacity(0.14),lineWidth:0.5)).shadow(color:.black.opacity(0.24),radius:14,y:5)
+   }.aspectRatio(image.size.width / max(1,image.size.height), contentMode: .fit).overlay(Rectangle().strokeBorder(Color.black.opacity(0.14),lineWidth:0.5)).shadow(color:.black.opacity(0.24),radius:14,y:5)
    .onChange(of:s.editingNote) { id in
     if let id, s.activeMark?.tool == "textformat" { DispatchQueue.main.async { if s.editingNote == id { noteFocused = true } } }
     else { noteFocused = false }
@@ -1737,8 +2093,8 @@ struct MarkupCanvas: View {
    .onChange(of:ObjectIdentifier(image)) { _ in
     if s.tool == ElementPicker.tool, let pixels = s.resources(image).pixels { s.elements.start(pixels) }
    }
-   .onChange(of:s.selected) { _ in interaction = nil; draft = nil }
-   .onChange(of:s.tool) { _ in interaction = nil; draft = nil }
+   .onChange(of:s.selected) { _ in interaction = nil; draft = nil; guides = MarkAlignment.Guides() }
+   .onChange(of:s.tool) { _ in interaction = nil; draft = nil; guides = MarkAlignment.Guides() }
   }
  }
 }
@@ -1760,16 +2116,51 @@ struct DockButton: View {
  }
 }
 struct DockDivider: View { var body: some View { Rectangle().fill(hairline).frame(width:1,height:18).padding(.horizontal,6) } }
+private struct ToolFamilyButton: View {
+ @ObservedObject var s: Studio
+ let family: ToolFamily
+
+ var body: some View {
+  let members = family.members
+  let isActive = members.contains(s.tool)
+  let current = isActive ? s.tool : family.primary
+  HStack(spacing:0) {
+   if let tool = tools.first(where:{ $0.icon == current }) {
+    DockButton(icon:toolSymbol(current),title:"\(tool.title) (\(tool.key.uppercased()))",on:isActive) {
+     s.chooseTool(current)
+    }
+   }
+   if !family.variants.isEmpty {
+    Menu {
+     ForEach(members,id:\.self) { icon in
+      if let tool = tools.first(where:{ $0.icon == icon }) {
+       Button { s.chooseTool(icon) } label: {
+        Label("\(tool.title) (\(tool.key.uppercased()))",systemImage:toolSymbol(icon))
+       }
+      }
+     }
+    } label: {
+     Image(systemName:"chevron.down").font(.system(size:9,weight:.semibold))
+      .frame(width:16,height:30).contentShape(Rectangle())
+    }
+    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+    .accessibilityLabel(family.title)
+    .help(members.compactMap { icon in tools.first { $0.icon == icon }?.title }.joined(separator:", "))
+   }
+  }
+ }
+}
+
 // Tools, then undo and redo, in one floating bar on the system material. Quick markup adds its own controls after them.
 struct ToolDock<Trailing: View>: View {
  @ObservedObject var s: Studio
  @ViewBuilder var trailing: Trailing
  var body: some View {
   HStack(spacing:2) {
-   ForEach(tools,id:\.icon) { t in DockButton(icon:toolSymbol(t.icon),title:"\(t.title) (\(t.key.uppercased()))",on:s.tool == t.icon) { s.chooseTool(t.icon) } }
+   ForEach(ToolFamily.dock) { family in ToolFamilyButton(s:s,family:family) }
    DockDivider()
-   DockButton(icon:"arrow.uturn.backward",title:"Undo (⌘Z)") { s.undo() }.disabled(s.undoStates.isEmpty)
-   DockButton(icon:"arrow.uturn.forward",title:"Redo (⇧⌘Z)") { s.redo() }.disabled(s.redoMarks.isEmpty)
+   DockButton(icon:"arrow.uturn.backward",title:"Undo (⌘Z)") { s.undo() }.disabled(!s.canUndo)
+   DockButton(icon:"arrow.uturn.forward",title:"Redo (⇧⌘Z)") { s.redo() }.disabled(!s.canRedo)
    trailing
   }.padding(5).background(.regularMaterial,in:RoundedRectangle(cornerRadius:13,style:.continuous))
    .overlay(RoundedRectangle(cornerRadius:13,style:.continuous).strokeBorder(hairline,lineWidth:0.5)).shadow(color:.black.opacity(0.18),radius:14,y:5)
@@ -1798,11 +2189,11 @@ struct QuickMarkupView: View {
  @ObservedObject var s: Studio
  @State private var styleOpen = false
  var body: some View {
-  let natural = s.canvasSize()
+  let natural = s.image?.size ?? .zero
   VStack(spacing:16) {
    header
    // Never larger than the capture itself, so a small selection stays crisp instead of being blown up.
-   Group {
+   NotesStage(s:s) {
     if let area = s.markupArea {
      AreaMarkupCanvas(s:s,area:area,canvas:natural)
     } else {
@@ -1813,55 +2204,87 @@ struct QuickMarkupView: View {
   }
   .padding(.horizontal,48).padding(.top,44).padding(.bottom,36)
   .frame(maxWidth:.infinity,maxHeight:.infinity)
-  .counterNoteEditor(s,bottomInset:84)
+  .feedbackEditor(s,quick:true)
   .background(ZStack { BlurBackdrop(); Color.black.opacity(0.38) }.ignoresSafeArea())
   .preferredColorScheme(.dark)
   .background(Group {
-   Button(""){s.undo()}.keyboardShortcut("z").disabled(s.undoStates.isEmpty)
-   Button(""){s.redo()}.keyboardShortcut("z",modifiers:[.command,.shift]).disabled(s.redoMarks.isEmpty)
+   Button(""){s.undo()}.keyboardShortcut("z").disabled(!s.canUndo)
+   Button(""){s.redo()}.keyboardShortcut("z",modifiers:[.command,.shift]).disabled(!s.canRedo)
    Button(""){s.finishMarkup(copy:true)}.keyboardShortcut("c")
-   Button(""){s.saveFromMarkup()}.keyboardShortcut("s")
+   Button(""){s.saveFromMarkup()}.keyboardShortcut("s").disabled(s.isPrivate)
   }.hidden())
  }
  var header: some View {
   HStack(spacing:8) {
+   if s.isPrivate {
+    Label("Private • No history",systemImage:"lock.fill").fontWeight(.semibold).fixedSize().layoutPriority(2)
+    Divider().frame(height:13)
+   }
    Image(systemName:s.markupArea == nil ? "pencil.tip" : "crop").foregroundStyle(.secondary)
    if let shot = s.shots.first(where:{$0.id == s.selected}) { Text(verbatim:"\(Int(shot.size.width)) × \(Int(shot.size.height))").monospacedDigit().foregroundStyle(.secondary) }
    if s.markupArea != nil { Text("Drag edges to resize") }
    Divider().frame(height:13).padding(.horizontal,3)
-   if let t = tools.first(where:{$0.icon == s.tool}) { Text(t.hint).foregroundStyle(.secondary).lineLimit(1) }
+   if let t = tools.first(where:{$0.icon == s.tool}) {
+    Text(s.isPrivate && s.tool == "drop.halffull" ? "Drag to cover sensitive details before review" : t.hint)
+     .foregroundStyle(.secondary).lineLimit(1)
+   }
   }
   .font(.system(size:12)).padding(.horizontal,14).frame(height:28).background(.regularMaterial,in:Capsule()).overlay(Capsule().strokeBorder(hairline,lineWidth:0.5))
  }
  @ViewBuilder var trailing: some View {
+  let tool = s.activeMark?.tool ?? s.tool
+  let styleTitle = s.activeMark == nil ? "Tool Style" : "Edit Selected Mark"
   DockDivider()
   Button { styleOpen.toggle() } label: {
-   Circle().fill(s.styleColor).frame(width:16,height:16).overlay(Circle().strokeBorder(Color.primary.opacity(0.3),lineWidth:0.5)).frame(width:32,height:30).contentShape(Rectangle())
-  }.buttonStyle(.plain).help(s.activeMark == nil ? "Color and Line Width" : "Edit Selected Mark")
-   .accessibilityLabel(s.activeMark == nil ? "Color and Line Width" : "Edit Selected Mark")
+   Group {
+    if MarkStyleControls.usesColor(tool) {
+     Circle().fill(s.styleColor).frame(width:16,height:16).overlay(Circle().strokeBorder(Color.primary.opacity(0.3),lineWidth:0.5))
+    } else {
+     Image(systemName:"slider.horizontal.3")
+    }
+   }.frame(width:32,height:30).contentShape(Rectangle())
+  }.buttonStyle(.plain).help(styleTitle).accessibilityLabel(styleTitle)
+   .disabled(s.activeMark == nil && ["cursorarrow","viewfinder","drop.halffull"].contains(tool))
    .popover(isPresented:$styleOpen,arrowEdge:.top) { stylePanel }
   DockDivider()
-  DockButton(icon:"square.and.arrow.down",title:"Save… (⌘S)") { s.saveFromMarkup() }
-  DockButton(icon:"square.stack.3d.up",title:"Add to Capture Stack (⇧Return)") { s.addMarkupToStack() }
-  DockButton(icon:"macwindow",title:"Open in Editor") { s.editFromMarkup() }
-  // The default action sits rightmost, as in any dialog: Return copies, Escape is Done.
-  Button("Done") { s.finishMarkup() }
-   .help(s.markupAutoCopy ? "Close; annotations are copied to the clipboard (Escape)" : "Close and keep the capture in history (Escape)").controlSize(.large).padding(.leading,8)
-  Button("Copy") { s.finishMarkup(copy:true) }.buttonStyle(.borderedProminent).controlSize(.large).help("Copy with annotations and close (Return)").padding(.leading,4).padding(.trailing,3)
+  if s.isPrivate {
+   Button("Discard",role:.destructive) { s.finishMarkup() }
+    .help("Discard this private capture (Escape)").controlSize(.large)
+   Button("Review…") { s.finishMarkup(copy:true) }
+    .buttonStyle(.borderedProminent).controlSize(.large).help("Review before copying (Return)")
+  } else {
+   Button { s.addMarkupToStack() } label: {
+    Label("Stack",systemImage:"square.stack.3d.up")
+   }.buttonStyle(.borderless).help("Add to Capture Stack (⇧Return)").padding(.horizontal,5)
+   Menu {
+    if let mark = s.activeMark, mark.supportsFeedback {
+     Button(mark.feedback == nil ? "Suggest Change…" : "Edit Instruction…") { s.editFeedback(mark) }
+    }
+    Button("Preview Agent Feedback…") { s.previewFeedback() }
+    Divider()
+    Button { s.saveFromMarkup() } label: { Label("Save…",systemImage:"square.and.arrow.down") }
+    Button { s.editFromMarkup() } label: { Label("Open in Editor",systemImage:"macwindow") }
+    Divider()
+    Button {
+     s.markupAutoCopy = false
+     s.finishMarkup()
+    } label: { Label("Keep in History Without Copying",systemImage:"clock") }
+   } label: {
+    Image(systemName:"ellipsis.circle").font(.system(size:16)).frame(width:32,height:30)
+   }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+    .accessibilityLabel("More Capture Actions").help("Save, open in editor or keep in history")
+   Button("Copy") { s.finishMarkup(copy:true) }.buttonStyle(.borderedProminent).controlSize(.large)
+    .help("Copy with annotations and close (Return)").padding(.leading,4).padding(.trailing,3)
+  }
  }
  var stylePanel: some View {
   VStack(alignment:.leading,spacing:10) {
-   SwatchGrid(s:s,custom:false)
-   HStack(spacing:8) {
-    Text("Width")
-    Slider(value:Binding(get:{ s.styleWidth },set:{ s.styleWidth = $0.rounded() }),in:2...18).controlSize(.small).accessibilityLabel("Line Width")
-    Text("\(Int(s.styleWidth))").monospacedDigit().foregroundStyle(.secondary).frame(width:18,alignment:.trailing)
-   }.font(.system(size:12))
+   MarkStyleControls(s:s,quick:true)
    if s.activeMark != nil {
     Divider()
     MarkActions(s:s) { styleOpen = false }
    }
-  }.padding(14).frame(width:200).preferredColorScheme(.dark)
+  }.padding(14).frame(width:220).preferredColorScheme(.dark)
  }
 }
 // The floating thumbnail: a small dark panel on the HUD material, in the corner chosen in Settings.
@@ -1911,6 +2334,14 @@ struct CapturePreview: View {
  let studio = Studio()
  let (image, marks) = renderSample(width:5120,height:2880)
  let raster = CanvasRaster()
+ let start = ProcessInfo.processInfo.systemUptime
+ let firstFrame = raster.display(studio,image:image,live:nil)
+ let direct = ProcessInfo.processInfo.systemUptime-start
+ let before = ProcessInfo.processInfo.systemUptime
+ autoreleasepool { _ = CanvasRaster().update(studio,image:image,marks:[],live:nil) }
+ let tiled = ProcessInfo.processInfo.systemUptime-before
+ print(String(format:"Unmarked preview preparation: %.3f ms direct, %.3f ms tiled (%d image)",direct*1000,tiled*1000,firstFrame.tiles.count))
+ if CommandLine.arguments.contains("--preview-only") { return }
  _ = studio.render(image,marks:marks)
  _ = raster.update(studio,image:image,marks:marks,live:nil)
  let draft = Mark(tool:"rectangle",start:CGPoint(x:0.15,y:0.7),end:CGPoint(x:0.2,y:0.8))
@@ -1930,15 +2361,27 @@ struct CapturePreview: View {
  timing("New spotlight") { i in var m = draft; m.tool = "flashlight.on.fill"; m.end.x += Double(i)*0.004; return m }
 }
 
-extension ContentView {
- func selfTest() {
+@MainActor func selfTest(_ s: Studio) {
  var failures = 0
  func check(_ condition: @autoclosure () -> Bool, line: Int = #line) {
   if !condition() { failures += 1; print("FAIL: internal check at line \(line)") }
  }
  failures += historySelfTest()
+ check(Set(ToolFamily.dock.flatMap(\.members)) == Set(tools.map(\.icon)))
+ check(historySearchSelfTest())
+ check(galleryPreviewTest())
+ check(galleryListingTest())
+ check(MarkAlignment.selfTest())
+ check(agentFeedbackTest())
+ check(feedbackEditorTest())
+ check(proposalSelfTest())
  check(ElementDetection.selfTest())
  check(Magnifier.selfTest())
+ var lens = Mark(tool:"plus.magnifyingglass",start:CGPoint(x:0.1,y:0.1),end:CGPoint(x:0.2,y:0.2))
+ lens.calloutZoom = 3; lens.calloutCenter = CGPoint(x:0.7,y:0.6)
+ let positioned = Magnifier.layout([lens],in:CGRect(x:0,y:50,width:400,height:300))[lens.id]
+ check(positioned == CGRect(x:220,y:125,width:120,height:90))
+ check((try? JSONDecoder().decode(HistoryMark.self,from:JSONEncoder().encode(HistoryMark(lens))))?.mark?.calloutCenter == lens.calloutCenter)
  check(elementWorkflowTest(s))
  let image = NSImage(size: NSSize(width:100,height:100))
  s.add(image,name:"First"); let first = s.selected!
@@ -1973,7 +2416,7 @@ extension ContentView {
  let editText = Mark(tool:"textformat",start:CGPoint(x:0.5,y:0.5),end:CGPoint(x:0.5,y:0.5),text:"")
  s.commit([editBox]); s.selectedMark = editBox.id
  s.chooseTool("textformat"); check(s.selectedMark == nil)
- s.commit(s.marks + [editText]); s.beginNote(editText); s.noteDraft = "Keep this text"
+ s.commit(s.marks + [editText]); s.beginNote(editText); s.textDraft = "Keep this text"
  s.chooseTool("cursorarrow")
  check(s.editingNote == nil && s.marks[1].text == "Keep this text")
  check(s.marks.mark(at:CGPoint(x:410,y:220),in:editSize,tolerance:4)?.id == editText.id)
@@ -2044,10 +2487,10 @@ extension ContentView {
  check(s.numberedNote(at:CGPoint(x:60,y:50)) == second.id && s.numberedNote(at:CGPoint(x:130,y:30)) == second.id && s.numberedNote(at:CGPoint(x:10,y:10)) == nil)
  s.undo(); check(s.marks.count == 2 && s.marks[1].text == "2")
  // Text still being typed when you copy is committed first, so it is part of the image.
- s.editingNote = second.id; s.noteDraft = "Typed, not submitted"; _ = s.flattened()
+ s.editingNote = second.id; s.numberDraft.text = "Typed, not submitted"; _ = s.flattened()
  check(s.editingNote == nil && s.marks.first(where:{$0.id == second.id})?.note == "Typed, not submitted")
  let typedText = Mark(tool:"textformat",start:CGPoint(x:0.1,y:0.1),end:CGPoint(x:0.1,y:0.1),text:"")
- s.commit(s.marks + [typedText]); s.editingNote = typedText.id; s.noteDraft = "Hello"; _ = s.flattened()
+ s.commit(s.marks + [typedText]); s.editingNote = typedText.id; s.textDraft = "Hello"; _ = s.flattened()
  check(s.marks.first(where:{$0.id == typedText.id})?.text == "Hello")
  let plain = s.render(base,marks:[counter])
  counter.note = "Note"
@@ -2059,6 +2502,61 @@ extension ContentView {
  check(far.redComponent > 0.99 && far.greenComponent > 0.99 && far.blueComponent > 0.99)
  // Compare each tile at its exact pixel position, including tiles reused from the committed frame.
  let (sample, mixed) = renderSample(width:1600,height:1000)
+ do {
+  let editor = Studio(), preview = CanvasRaster()
+  let suite = "Snapline.ToolTest." + UUID().uuidString
+  let preferences = UserDefaults(suiteName:suite)!
+  defer { preferences.removePersistentDomain(forName:suite) }
+  check(editor.tool == "number.circle" && Studio.initialTool("unknown") == "number.circle")
+  editor.setDefaultTool("rectangle",preferences:preferences)
+  check(Studio.initialTool(preferences.string(forKey:"defaultMarkupTool")) == "rectangle")
+  editor.chooseTool("pencil")
+  editor.add(sample,name:"Typing")
+  check(editor.tool == "rectangle")
+  editor.setDefaultTool("number.circle",preferences:preferences)
+  check(editor.tool == "rectangle")
+  editor.add(sample,name:"Next capture")
+  check(editor.tool == "number.circle")
+  let privateEditor = Studio(isPrivate:true)
+  privateEditor.add(sample,name:"Private")
+  check(privateEditor.tool == "drop.halffull")
+  let plain = preview.display(editor,image:sample,live:nil)
+  check(plain.tiles.count == 1 && plain.tiles.first?.image === sample && plain.extent == sample.size)
+  let drawing = preview.display(editor,image:sample,live:counter)
+  check(!drawing.tiles.isEmpty && drawing.tiles.allSatisfy { $0.image !== sample })
+  check(preview.display(editor,image:sample,live:nil).tiles.first?.image === sample)
+  editor.commit([counter]); editor.beginNote(counter)
+  let original = preview.update(editor,image:sample,marks:editor.marks,live:nil)
+  var updates = 0
+  let observer = editor.objectWillChange.sink { updates += 1 }
+  let message = "A longer numbered note that wraps to another line without moving the editor."
+  for character in message {
+   editor.numberDraft.text.append(character)
+   let frame = preview.update(editor,image:sample,marks:editor.marks,live:editor.noteBeingEdited)
+   check(frame.0 == original.0 && frame.1.count == original.1.count &&
+         zip(frame.1,original.1).allSatisfy { $0.image === $1.image })
+  }
+  observer.cancel()
+  check(updates == 0 && editor.marks == [counter])
+  editor.finishNote()
+  check(editor.marks.first?.note == counter.note + message)
+  editor.undo(); check(editor.marks == [counter])
+  editor.beginNote(counter); editor.numberDraft.text = "Cancelled"; editor.finishNote(save:false)
+  check(editor.marks == [counter])
+  editor.commit([counter,second])
+  let initial = preview.update(editor,image:sample,marks:editor.canvasMarks,live:nil)
+  editor.beginNote(counter)
+  editor.numberDraft.text = "First line\nSecond line"
+  editor.stepNumber(1)
+  check(editor.editingNote == second.id && editor.numberDraft.text == second.note)
+  check(editor.marks.first?.note == "First line\nSecond line")
+  editor.stepNumber(-1)
+  check(editor.editingNote == counter.id && editor.numberDraft.text == "First line\nSecond line")
+  let switched = preview.update(editor,image:sample,marks:editor.canvasMarks,live:nil)
+  check(switched.0 == sample.size && switched.1.count == initial.1.count &&
+        zip(initial.1,switched.1).allSatisfy { $0.image === $1.image })
+  check(numberColumnTest(editor))
+ }
  let raster = CanvasRaster()
  func matchesFull(_ live: Mark?, marks: [Mark] = mixed) -> Bool {
   let effective = live.map { draft in marks.replacingMark(with:draft) } ?? marks
@@ -2113,7 +2611,7 @@ extension ContentView {
  } else { check(false) }
  Shot.clearImageCaches(); try? previewStore.clear()
  // Copy writes PNG without touching the real clipboard.
- let board = NSPasteboard(name:NSPasteboard.Name("com.bramvgent.snapline.selftest"))
+ let board = NSPasteboard.withUniqueName()
  // macOS also lists TIFF, converted only if an app asks for it; the data we write, and the first type apps see, is PNG.
  var copied: Bool?, superseded: Bool?
  s.copy(to:board) { superseded = $0 }
@@ -2121,7 +2619,38 @@ extension ContentView {
  let deadline = Date().addingTimeInterval(5)
  while copied == nil && Date() < deadline { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
  check(superseded == false && copied == true && board.types?.first == .png && board.data(forType:.png)?.prefix(4) == Data([0x89,0x50,0x4E,0x47]))
+ var conflicted: Bool?
+ s.copy(to:board) { conflicted = $0 }
+ board.clearContents()
+ board.setString("Newer copy",forType:.string)
+ let limit = Date().addingTimeInterval(5)
+ while conflicted == nil && Date() < limit { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
+ check(conflicted == false && board.string(forType:.string) == "Newer copy")
+ let isolated = Studio(isPrivate:true)
+ isolated.add(base,name:"Private")
+ isolated.commit([Mark(tool:"drop.halffull",start:.zero,end:CGPoint(x:1,y:1))])
+ check(isolated.historyStore == nil && isolated.historyPending.isEmpty && isolated.stack.ids.isEmpty)
+ check(isolated.makeDragExport(isolated.shots[0].id) == nil)
+ var denied: Bool?
+ isolated.copy(to:board) { denied = $0 }
+ check(denied == false && board.string(forType:.string) == "Newer copy")
+ let preview = isolated.stackThumbnail(isolated.shots[0])
+ check(brightness(preview,50,50) < 0.02)
  board.releaseGlobally()
+ let searchable = Studio()
+ searchable.add(base,name:"Sample")
+ var searchableNote = counter; searchableNote.note = "Reposition the title"
+ searchable.commit([searchableNote]); searchable.search = "REPOSITION"
+ check(searchable.visibleCaptures.count == 1)
+ searchable.selectedMark = searchableNote.id
+ searchable.duplicateMark()
+ check(searchable.marks.count == 2 && searchable.marks.last?.text == "2" && searchable.marks.last?.id != searchableNote.id)
+ searchable.undo(); searchable.selectedMark = searchableNote.id
+ searchable.nudge(124,step:1)
+ check(abs(searchable.marks[0].start.x-searchableNote.start.x-0.01) < 0.0001)
+ searchable.undo(); check(searchable.marks == [searchableNote])
+ searchable.selectedMark = searchableNote.id; searchable.deleteMark()
+ check(searchable.visibleCaptures.isEmpty)
  // Menu bar hiding: a divider is only pushed wide while the arrow stays to its right, so the arrow can never be hidden with the rest.
  let inOrder = MenuBarLayout(arrow:900,divider:870,alwaysHidden:700), arrowLeft = MenuBarLayout(arrow:850,divider:870,alwaysHidden:700), mixedUp = MenuBarLayout(arrow:900,divider:870,alwaysHidden:880)
  check(inOrder.lengths(for:.hidden,normal:12) == (.hidden,MenuBarLayout.pushed,12) && inOrder.lengths(for:.shown,normal:12) == (.shown,12,MenuBarLayout.pushed) && inOrder.lengths(for:.all,normal:12) == (.all,12,12))
@@ -2134,7 +2663,7 @@ extension ContentView {
  check(newerPreferences?.show == .automatic && newerPreferences?.hover == true && chosenPreferences?.show == .shelf)
  // Icon spacing: the three choices map to the system values and back; anything else on the Mac counts as custom.
  check(MenuBarSpacing.matching(spacing:nil,padding:nil) == .standard && MenuBarSpacing.matching(spacing:10,padding:6) == .small && MenuBarSpacing.matching(spacing:6,padding:4) == .tiny && MenuBarSpacing.matching(spacing:12,padding:8) == nil)
- check(CaptureShortcut.defaults["MenuBar"] == nil && CaptureShortcut.defaults["FindItem"] == nil && CaptureShortcut.actions.count == 7 && CaptureShortcut.title("Fullscreen") == "Capture Screen")
+ check(CaptureShortcut.defaults["MenuBar"] == nil && CaptureShortcut.defaults["FindItem"] == nil && CaptureShortcut.actions.count == 6 && CaptureShortcut.title("Fullscreen") == "Capture Screen")
  // The finder: which side of the dividers an item is on, and what it is called.
  let spot = CGRect(x:-3700,y:0,width:40,height:24)
  check(MenuBarScanner.place(spot,divider:-3460,alwaysHidden:nil) == .hidden && MenuBarScanner.place(spot,divider:-3460,alwaysHidden:-3600) == .alwaysHidden && MenuBarScanner.place(CGRect(x:1700,y:0,width:30,height:24),divider:1500,alwaysHidden:1300) == .visible && MenuBarScanner.place(spot,divider:nil,alwaysHidden:nil) == .visible)
@@ -2194,7 +2723,11 @@ extension ContentView {
   test.redo(); check(test.marks.count == 2 && test.marks[0].end.x == 150.0/320)
   test.undo(); test.resizeMarkupArea(small)
   check(test.marks == [ink] && test.shots.count == 1)
-  test.dismissMarkup(); check(test.markupArea == nil)
+  test.undo(); check(test.markupArea?.rect == large && test.marks.count == 1)
+  test.undo(); check(test.markupArea?.rect == small && test.marks == [ink])
+  test.redo(); check(test.markupArea?.rect == large)
+  test.redo(); check(test.markupArea?.rect == small)
+  test.dismissMarkup(); check(test.markupArea == nil && test.cropUndo.isEmpty && test.cropRedo.isEmpty)
  }
  // The color under the pointer reads the same from BGRA bytes (what ScreenCaptureKit returns), RGBA bytes, and by drawing.
  for info in [CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue, CGImageAlphaInfo.premultipliedLast.rawValue] {
@@ -2208,7 +2741,7 @@ extension ContentView {
  // Both drag payloads carry the flattened file, even when another capture is selected.
  s.add(base,name:"../Review: notes.PNG")
  let dragID = s.selected!
- s.commit([counter]); s.editingNote = counter.id; s.noteDraft = "Draft note"
+ s.commit([counter]); s.editingNote = counter.id; s.numberDraft.text = "Draft note"
  let selectedExport = s.makeDragExport(dragID)
  check(s.editingNote == nil && s.marks.first?.note == "Draft note")
  let expected = Studio.pngData(s.render(base,marks:s.marks))
@@ -2273,6 +2806,7 @@ extension ContentView {
  } else { check(false) }
  // Use a private board so stack tests never paste into another application.
  do {
+  check(stackRecoveryTest())
   let model = CaptureStack(), one = UUID(), two = UUID()
   model.add(one); model.add(two); model.add(one)
   check(model.ids == [one,two])
@@ -2289,7 +2823,7 @@ extension ContentView {
   var legacy = CaptureShortcut.defaults.filter { CaptureShortcut.required.contains($0.key) }
   check(CaptureShortcut.restored(legacy,legacy:true) == CaptureShortcut.defaults)
   check(CaptureShortcut.restored(legacy,legacy:false) == legacy)
-  legacy["Area"] = CaptureShortcut.defaults["PasteStack"]
+  legacy["Area"] = CaptureShortcut(key:"v",code:9,modifiers:NSEvent.ModifierFlags([.command,.option]).rawValue)
   check(CaptureShortcut.restored(legacy,legacy:true)["PasteStack"] == nil)
   var note = counter; note.text = "3"; note.note = "Align the title"
   let prompt = StackOutput.prompt([("First",[note],"Keep icons"),("Second",[],"Match colors")])
@@ -2309,22 +2843,29 @@ extension ContentView {
   studio.stack.add(original); studio.commit([Mark(tool:"drop.halffull",start:.zero,end:CGPoint(x:1,y:1))])
   studio.add(base,name:"Second"); studio.stack.add(studio.selected!)
   check(studio.stackShots.map(\.name) == ["First","Second"] && studio.stackShots.first?.marks.count == 1)
+  check(StackOutput.preview(studio.stackShots,studio:studio)?.size == StackOutput.combined([redacted,base])?.size)
   studio.remove(original); check(studio.stack.ids == [studio.selected!])
   studio.clearHistory(); check(studio.stack.ids.isEmpty)
  } catch { print(error); check(false) }
  Shot.clearImageCaches(); try? dragStore.clear()
  guard failures == 0 else { DragExport.cleanUp(); fflush(stdout); exit(1) }
+ print("PASS: numbered-note typing reuses every preview tile without publishing editor updates, submit, undo and cancel")
+ print("PASS: search invalidation, filters, alignment, structured feedback, redacted close-ups and revision review")
+ print("PASS: private draft isolation, clipboard conflict, masked previews, note search, nudging, crop undo, grouped tools and stack recovery")
  print("PASS: style undo, deletion undo, flattened redaction, blur and pixelate, spotlight, counter notes, default capture flow, ordered PNG clipboard and byte-identical preview tiles, stored and in-memory previews")
  print("PASS: per-capture annotations, undo/redo, selection, deletion, default shortcut uniqueness")
  print("PASS: annotation hit testing, resizing, layer order, text editing, and counter size persistence")
  print("PASS: menu bar hiding order checks, older preferences, icon spacing choices, finder places and names")
  print("PASS: items left out for lack of room, items matched to windows, room needed, contents and size of the bar")
  print("PASS: drag export filename, file URL and PNG payloads, per-capture flattening, and stored captures flattened from disk")
+ print("PASS: asynchronous gallery previews, redaction, visible priority, bounded prefetch, filtered neighbors and sidebar isolation")
  print("PASS: gallery selection, filtered selection, batch PNG flattening, filename collisions, and partial export recovery")
  print("PASS: capture stack ordering, shortcut migration, history cleanup, combined images, instructions and multi-item clipboard")
  print("PASS: area selection snapping to visible window edges, Retina crops, color under the pointer")
- NSApp.terminate(nil)
+ DragExport.cleanUp()
  }
+
+extension ContentView {
  func screenshotIfNeeded() {
   let args = CommandLine.arguments
   guard let idx = args.firstIndex(of:"--screenshot"), args.count > idx+1 else { return }
@@ -2350,6 +2891,7 @@ extension NSToolbarItem.Identifier {
  private var workspace: NSWindow?
  private var statusItem: NSStatusItem?
  private var chrome: AnyCancellable?
+ private var sidebarVisibility: AnyCancellable?
  private var headless: Bool { CommandLine.arguments.contains("--screenshot") || CommandLine.arguments.contains("--self-test") }
  // Started by macOS at login, Snapline goes straight to the menu bar without opening its window.
  private var launchedAtLogin: Bool {
@@ -2387,7 +2929,8 @@ extension NSToolbarItem.Identifier {
   // Sidebar and content are a standard split view, so the sidebar gets the system material,
   // runs the full height of the window and collapses the usual way.
   let split = NSSplitViewController()
-  let sidebar = NSSplitViewItem(sidebarWithViewController: host(SidebarView(s: studio)))
+  let updates = SidebarUpdates(studio)
+  let sidebar = NSSplitViewItem(sidebarWithViewController: host(SidebarView(s:studio,updates:updates)))
   sidebar.minimumThickness = 220
   sidebar.maximumThickness = 320
   let content = NSSplitViewItem(viewController: host(ContentView()))
@@ -2395,6 +2938,8 @@ extension NSToolbarItem.Identifier {
   split.addSplitViewItem(sidebar)
   split.addSplitViewItem(content)
   window.contentViewController = split
+  sidebar.isCollapsed = true
+  sidebarVisibility = sidebar.publisher(for:\.isCollapsed).removeDuplicates().sink { updates.collapsed = $0 }
   window.setContentSize(NSSize(width: 1200, height: 790))
   let toolbar = NSToolbar(identifier: "Snapline")
   toolbar.delegate = self
@@ -2404,16 +2949,16 @@ extension NSToolbarItem.Identifier {
   workspace = window
   studio.editorWindow = window
   // The title, subtitle and toolbar follow whatever is open.
-  chrome = studio.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshChrome() }
+  chrome = studio.objectWillChange.debounce(for:.milliseconds(1),scheduler:DispatchQueue.main).sink { [weak self] _ in self?.refreshChrome() }
   refreshChrome()
   window.center()
   installMainMenu()
   if CommandLine.arguments.contains("--menubar-check") { MenuBarManager.shared.runCheck(); return }
   if CommandLine.arguments.contains("--menubar-items") { MenuBarFinder.shared.runListing(); return }
-  if CommandLine.arguments.contains("--self-test") { window.orderFront(nil); return }
+
   if headless { showWorkspace(); return }
   installStatusItem()
-  MenuBarManager.shared.start()
+
   // Shortcuts are set up here as well as by the window, so they work when the window has never been opened.
   studio.installKeyboard()
   if !launchedAtLogin { showWorkspace() }
@@ -2433,7 +2978,7 @@ extension NSToolbarItem.Identifier {
   } else if let shot = studio.shots.first(where: { $0.id == studio.selected }) {
    let canvas = studio.canvasSize()
    title = shot.name.isEmpty ? "Untitled" : shot.name
-   subtitle = "\(Int(shot.size.width)) × \(Int(shot.size.height))" + (canvas == shot.size ? "" : " (\(Int(canvas.width)) × \(Int(canvas.height)) with notes)") + (shot.savedURL == nil ? " · No PNG exported" : " · PNG exported")
+   subtitle = "\(Int(shot.size.width)) × \(Int(shot.size.height))" + (canvas == shot.size ? "" : " (\(Int(canvas.width)) × \(Int(canvas.height)) with notes)") + (shot.savedURL == nil ? "" : " · PNG exported")
   }
   if window.title != title { window.title = title }
   if window.subtitle != subtitle { window.subtitle = subtitle }
@@ -2456,7 +3001,7 @@ extension NSToolbarItem.Identifier {
    // A search field of a fixed, modest width; left to itself the system search item stretches across the toolbar.
    let item = NSToolbarItem(itemIdentifier: id)
    let field = NSSearchField()
-   field.placeholderString = "Search"
+   field.placeholderString = "Search captures"
    field.delegate = self
    field.target = self
    field.action = #selector(searchChanged(_:))
@@ -2488,7 +3033,7 @@ extension NSToolbarItem.Identifier {
   case .saveImage:
    item.toolTip = studio.section == "History" ? "Save Selected Captures (⌘S)" : toolbarItems[.saveImage]?.tip
    return studio.canSaveCurrentView
-  case .inspector: return studio.section != "History"
+  case .inspector: return studio.section != "History" && studio.image != nil && !studio.focusMode
   default: return true
   }
  }
@@ -2536,7 +3081,13 @@ extension NSToolbarItem.Identifier {
  func menuNeedsUpdate(_ menu: NSMenu) {
   menu.removeAllItems()
   let studio = Studio.shared
-  for (mode, title) in [("Area","Capture Area"),("Window","Capture Window"),("Fullscreen","Capture Screen")] {
+  if studio.privateDraft != nil {
+   let item = NSMenuItem(title:"Return to Private Capture",action:#selector(resumePrivate),keyEquivalent:"")
+   item.target = self; menu.addItem(item)
+   menu.addItem(withTitle:"Quit Snapline",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+   return
+  }
+  for (mode, title) in [("Area","Capture Area"),("PrivateArea","Capture Private Area…"),("Window","Capture Window"),("Fullscreen","Capture Screen")] {
    let item = NSMenuItem(title:title,action:#selector(captureFromMenu(_:)),keyEquivalent:"")
    item.target = self; item.representedObject = mode
    if let shortcut = studio.shortcuts[mode] { item.keyEquivalent = shortcut.key; item.keyEquivalentModifierMask = shortcut.flags }
@@ -2552,25 +3103,19 @@ extension NSToolbarItem.Identifier {
    if let shortcut = studio.shortcuts[action] { item.keyEquivalent = shortcut.key; item.keyEquivalentModifierMask = shortcut.flags }
    menu.addItem(item)
   }
-  if count > 0 || studio.stack.pendingInstructions != nil {
+  if count > 0 || studio.stack.hasPendingInstructions {
    let instructions = NSMenuItem(title:count == 0 ? "Copy Last Instructions" : "Copy Stack Instructions",action:#selector(copyInstructions),keyEquivalent:"")
    instructions.target = self; menu.addItem(instructions)
   }
-  if count > 0 {
+  if studio.stack.canRestore {
+   let restore = NSMenuItem(title:"Restore Last Stack",action:#selector(restoreStack),keyEquivalent:"")
+   restore.target = self; menu.addItem(restore)
+  }
+  if count > 0 || studio.stack.hasRecovery {
    let clear = NSMenuItem(title:"Clear Stack",action:#selector(clearStack),keyEquivalent:"")
    clear.target = self; menu.addItem(clear)
   }
   menu.addItem(.separator())
-  let bar = MenuBarManager.shared
-  if MenuBarManager.available, bar.preferences.enabled {
-   let item = NSMenuItem(title:bar.isHidden ? "Show Hidden Menu Bar Items" : "Hide Menu Bar Items",action:#selector(toggleMenuBarItems),keyEquivalent:"")
-   item.target = self
-   if let shortcut = studio.shortcuts["MenuBar"] { item.keyEquivalent = shortcut.key; item.keyEquivalentModifierMask = shortcut.flags }
-   menu.addItem(item)
-  }
-  let find = NSMenuItem(title:"Find a Menu Bar Item…",action:#selector(findMenuBarItem),keyEquivalent:""); find.target = self
-  if let shortcut = studio.shortcuts["FindItem"] { find.keyEquivalent = shortcut.key; find.keyEquivalentModifierMask = shortcut.flags }
-  menu.addItem(find); menu.addItem(.separator())
   let open = NSMenuItem(title:"Open Snapline",action:#selector(openWorkspace),keyEquivalent:""); open.target = self; menu.addItem(open)
   let image = NSMenuItem(title:"Open Image…",action:#selector(openImage),keyEquivalent:""); image.target = self; menu.addItem(image)
   let settings = NSMenuItem(title:"Settings…",action:#selector(openSettings),keyEquivalent:""); settings.target = self; menu.addItem(settings)
@@ -2581,17 +3126,19 @@ extension NSToolbarItem.Identifier {
  @objc private func showStack() { Studio.shared.openStack(recent:false) }
  @objc private func clearStack() { Studio.shared.stack.clear() }
  @objc private func copyInstructions() { Studio.shared.copyStackInstructions() }
- @objc private func toggleMenuBarItems() { MenuBarManager.shared.toggle() }
- @objc private func findMenuBarItem() { MenuBarFinder.shared.open() }
+ @objc private func restoreStack() { Studio.shared.restoreStack() }
+ @objc private func resumePrivate() { NSApp.activate(ignoringOtherApps:true); Studio.shared.privateDraft?.markup?.makeKeyAndOrderFront(nil) }
  @objc private func openWorkspace() { showWorkspace() }
  @objc private func openImage() { showWorkspace(); Studio.shared.open() }
  @objc private func openSettings() { Studio.shared.showSettings() }
  private func showWorkspace() {
+  if Studio.shared.privateDraft != nil { resumePrivate(); return }
   guard let window = workspace else { return }
   NSApp.unhide(nil)
   if window.isMiniaturized { window.deminiaturize(nil) }
   if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(window.frame) }) { window.center() }
   window.makeKeyAndOrderFront(nil)
+  Studio.shared.historySearch.refresh(Studio.shared)
   NSApp.activate(ignoringOtherApps: true)
  }
  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -2605,6 +3152,21 @@ extension NSToolbarItem.Identifier {
  @MainActor static func main() {
   if CommandLine.arguments.contains("--bench") { renderBenchmark(); return }
   let app = NSApplication.shared
+  if let i = CommandLine.arguments.firstIndex(of:"--render-check"), i+1 < CommandLine.arguments.count {
+   app.setActivationPolicy(.prohibited)
+   do { try renderInterfaceChecks(to:URL(fileURLWithPath:CommandLine.arguments[i+1],isDirectory:true)) }
+   catch { print(error); exit(1) }
+   return
+  }
+  if CommandLine.arguments.contains("--self-test") {
+   app.setActivationPolicy(.prohibited)
+   selfTest(Studio())
+   if CommandLine.arguments.contains("--check-ocr") {
+    guard HistorySearch.verifyRecognition() else { print("FAIL: Vision fixture or local model unavailable"); exit(1) }
+    print("PASS: Vision recognized visible text, excluded covered text and mapped the matching region")
+   }
+   return
+  }
   let delegate = Delegate()
   app.delegate = delegate
   withExtendedLifetime(delegate) { app.run() }

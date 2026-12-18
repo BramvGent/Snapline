@@ -1,0 +1,144 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Snapline · Agent feedback</title>
+<style>
+:root{--ink:var(--foreground,#27272c);--line:var(--border,#dedde3);--quiet:var(--muted-foreground,#73737b);--blue:#355ce2;--paper:var(--card,#fafafc);--soft:var(--secondary,#eeeff4);font-family:var(--font-sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);color:var(--ink)}
+*{box-sizing:border-box}body{margin:0 auto;max-width:970px;font-size:14px;line-height:1.45}button,select,input,textarea{font:inherit;color:inherit}button,select{cursor:pointer;background:var(--paper);border:1px solid var(--line);border-radius:8px;min-height:34px;padding:6px 11px;font-weight:550;font-size:13px}button:hover{filter:brightness(.94)}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid #769cff;outline-offset:2px}button.active,.cta{background:var(--blue);color:white;border-color:transparent}button:disabled{opacity:.5;cursor:default}nav,.bar,.row,.foot,.tools{display:flex;align-items:center;gap:7px;flex-wrap:wrap}nav{gap:2px;border-bottom:1px solid var(--line);padding-bottom:10px}nav button{flex:auto;background:none;border-color:transparent;padding:6px 7px;white-space:nowrap}nav button.active{background:#426aff1c;color:var(--ink);box-shadow:inset 0 0 0 1px #6382ff66}nav span{opacity:.6;margin-right:5px;font-size:11px;font-variant-numeric:tabular-nums}.bar{margin:15px 0 11px;justify-content:space-between}h2{font-size:19px;letter-spacing:-.55px;line-height:1.2;margin:0 0 4px}p{margin:0}small,.sub{color:var(--quiet);font-size:13px}.bar>div{flex:1;min-width:220px}.bare{background:none;border-color:transparent;color:var(--quiet)}.stage{position:relative;background:#242632;border-radius:13px;overflow:hidden;padding:clamp(10px,2.4vw,25px);box-shadow:inset 0 0 0 1px #7773}canvas{display:block;width:100%;border-radius:8px;box-shadow:0 7px 17px #0003;touch-action:none;cursor:crosshair}.tools{margin:0 0 10px}.tools button{min-height:30px;padding:4px 10px}.row{margin:8px 0;flex-wrap:nowrap}.pin{padding:0;min-height:24px;width:24px;height:24px;flex:none;color:white;background:#345be2;border:0;border-radius:50%;font-weight:700;font-size:12px}.row textarea,textarea{flex:1;min-width:0;background:transparent;border:1px solid var(--line);border-radius:7px;padding:7px 10px}textarea{width:100%;resize:vertical;min-height:65px}.row .bare{padding:0 6px;font-size:18px}.row small{min-width:72px;text-align:right;font-size:12px}.foot{margin-top:13px;border-top:1px solid var(--line);padding:12px 0 4px}.grow{flex:1}label{display:flex;gap:6px;align-items:center;font-size:13px}input{accent-color:var(--blue)}input[type=range]{width:100%}.output{background:var(--soft);border-radius:10px;padding:13px;margin:10px 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.55}.mono{font:12px/1.6 var(--font-mono,monospace)}.top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:13px 0 6px}.zoom{width:112px;max-height:88px;object-fit:contain;box-shadow:none;background:#242632;border-radius:5px;cursor:default}.split{display:grid;grid-template-columns:1fr 1fr;gap:10px}.split canvas{box-shadow:none}.split>div{min-width:0}.split b{display:block;color:white;font-size:12px;margin:0 0 7px}.checked{text-decoration:line-through;opacity:.65}.check{margin:10px 0;font-size:14px}.check input{width:16px;height:16px}.note{font-size:12px;color:var(--quiet);margin-top:8px}.pill{border-radius:6px;font-size:12px;padding:4px 8px;background:var(--soft)}#status{font-size:13px;min-height:22px;margin-top:5px}#panel{margin-top:10px}.pair{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.pair select{flex:auto;min-width:0}.pair span{font-size:18px}#manual{display:none}.split canvas{cursor:pointer}
+@media(max-width:520px){nav button{flex:1 0 30%;font-size:12px;padding:5px 1px}.row small{display:none}.split{grid-template-columns:1fr}.row textarea{font-size:13px}.foot .grow{display:none}.foot{justify-content:space-between}.zoom{width:70px}.bar{margin-top:11px}.row{gap:5px}.tools{gap:4px}.tools button{font-size:12px;padding:5px 8px}}
+.row textarea{min-height:36px;overflow:hidden;resize:none;line-height:19px}.row .zoom{max-height:100px}.row textarea:focus{border-color:var(--blue)}.sub,.bare,.row small{color:color-mix(in srgb,var(--ink) 70%,transparent)}
+</style>
+<body><nav id="nav" aria-label="Feedback concepts"></nav>
+<div class="bar"><div><h2 id="heading"></h2><p class="sub" id="hint"></p></div><button id="reset" class="bare">↺ Reset</button></div>
+<div id="tools" class="tools"></div>
+<div class="stage" id="stage"><canvas id="screen" width="1800" height="840" aria-label="Sample screenshot of a music player"></canvas></div>
+<section id="panel"></section><div id="actions" class="foot"></div><div id="status" role="status"></div><textarea aria-label="Copy manually" id="manual" readonly></textarea>
+<script>
+const $=id=>document.getElementById(id), W=900,H=420, blue='#345be2', red='#dc3d53';
+let tab=0,mode='Move',show=false,coords=true,drag=null,compare=50,refA=0,refB=0,shared=false,include=true;
+const labels=['Copy','Actions','Regions','Review','Reference','Agent'],titles=['Copy for Agent','Give a mark an action','Notes with close-ups','Check the revision','Match a reference','Share with a local agent'];
+const hints=['Click the capture to add a pin. Drag a number or edit its note below.','Choose a tool, then drag on the capture to generate an instruction.','Draw a box around a detail. The agent gets the crop and your note.','Slide between two example captures. Check off the fixes you accept.','Pick a target on the left and a source on the right, then describe what to borrow.','Preview a local handoff using your pins. This simulation never connects to an agent.'];
+const base=()=>[{x:405,y:87,t:'Align the album title with the track list.'},{x:715,y:324,t:'Replace the play button with a dark pill labelled “Play album”.'}];
+let pins=base(),regions=[{x:380,y:140,w:459,h:125,t:'Give the tracks more breathing room. Keep the durations right-aligned.'}],marks=[{mode:'Move',x:427,y:104,a:381,b:104}],resolved=[false,false],instruction='Use the reference typography and spacing. Keep our album title and artwork.';
+const targets=['Album title','Track list','Play button','Artwork'],boxes=[[373,48,427,82],[367,138,471,140],[715,294,125,66],[55,52,268,268]],refBoxes=[[368,49,463,84],[374,139,456,137],[665,294,169,66],[55,52,268,268]];
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;').replaceAll('>','&gt;');
+const btn=(text,cmd,cls='')=>'<button class="'+cls+'" data-do="'+cmd+'">'+text+'</button>';
+const check=(id,label,on)=>'<label><input type="checkbox" id="'+id+'" '+(on?'checked':'')+'>'+label+'</label>';
+function ctx(el){let c=el.getContext('2d');c.setTransform(2,0,0,2,0,0);return c}
+function rect(c,x,y,w,h,r,col){c.beginPath();c.roundRect(x,y,w,h,r);c.fillStyle=col;c.fill()}
+function text(c,s,x,y,n,col='#22282b',weight=500,font='-apple-system, Arial, sans-serif'){c.fillStyle=col;c.font=weight+' '+n+'px '+font;c.fillText(s,x,y)}
+function line(c,x,y,a,b,color,width=1){c.beginPath();c.moveTo(x,y);c.lineTo(a,b);c.strokeStyle=color;c.lineWidth=width;c.stroke()}
+function art(c,alt){
+ c.save();c.translate(62,59);c.beginPath();c.roundRect(0,0,254,254,5);c.clip();
+ let g=c.createLinearGradient(0,0,0,254);g.addColorStop(0,alt?'#495a85':'#e17d52');g.addColorStop(.58,alt?'#dca79e':'#ffce87');g.addColorStop(1,'#ffecb6');c.fillStyle=g;c.fillRect(0,0,254,254);
+ rect(c,alt?45:130,41,83,83,42,'#fff1c5');
+ let seed=71,rand=()=>((seed=seed*16807%2147483647)/2147483647);
+ ['#d57c54','#ac5547','#724246','#373847','#162f36'].forEach((col,i)=>{
+ c.beginPath();c.moveTo(0,260);let noise=0;for(let x=0;x<=258;x+=2){noise=noise*.8+(rand()-.5)*5;c.lineTo(x,112+26*i+Math.cos(x/53+i*3)*25+Math.sin(x/22+i)*9+noise)}c.lineTo(258,260);c.closePath();c.fillStyle=alt?['#a3788c','#825b79','#513e62','#353351','#1e263e'][i]:col;c.fill()});
+ for(let i=0;i<12000;i++){c.fillStyle=rand()>.5?'#ffeed921':'#28123616';c.fillRect(rand()*254,rand()*254,1.1,1.1)}
+ text(c,alt?'Nightfall':'Hinterland',18,227,29,'#fff1d2',400,'Georgia,serif');c.restore()
+}
+function player(c,after=false,alt=false){
+ c.save();c.fillStyle=alt?'#f2e9db':'#fcfbf7';c.fillRect(0,0,W,H);
+ ['#e17063','#edb951','#71b67c'].forEach((k,i)=>rect(c,17+i*19,15,11,11,6,k));
+ text(c,'◖◗  Fieldwork',390,26,15,'#686962',650);art(c,alt);
+ text(c,alt?'Nightfall':'Hinterland',after||alt?380:426,91,alt?45:42,'#242b2a',alt?400:700,alt?'Georgia,serif':'Arial,sans-serif');
+ text(c,alt?'Etta Lane   /   2025':'June Park   /   2026',after||alt?381:428,121,18,'#767972');
+ let tracks=alt?['Dusk','Blue hour','Lanterns']:['First Light','The Long Way','Pine & Salt'];
+ tracks.forEach((v,i)=>{let y=169+i*45;line(c,381,y-26,829,y-26,'#dcded7');text(c,'0'+(i+1),381,y,15,'#92958c');text(c,v,427,y,18,'#303a35',550);text(c,['3:42','4:18','2:57'][i],787,y,16,'#737870')});
+ text(c,'01:24',63,350,14,'#77796f');text(c,'03:42',275,350,14,'#77796f');rect(c,62,325,254,4,2,'#d9dacf');rect(c,62,325,94,4,2,'#333d33');
+ text(c,'＋  Add to library',381,334,17,'#545d54',550);
+ let wide=after||alt;rect(c,wide?674:729,302,wide?155:100,48,wide?24:7,wide?'#233b34':'#e7e8e1');text(c,wide?'▶   Play album':'▶   Play',wide?693:748,332,17,wide?'#fff':'#29322a',600);
+ line(c,0,377,900,377,'#ddded8');text(c,'Playing now     /     '+tracks[0],62,404,15,'#63685e');text(c,'ⅠⅠ      ▸Ⅰ',759,405,17);c.restore()
+}
+function pin(c,n,x,y){c.save();c.shadowColor='#17214350';c.shadowBlur=6;rect(c,x-18,y-18,36,36,18,'white');c.shadowBlur=0;rect(c,x-15,y-15,30,30,15,blue);c.textAlign='center';text(c,n,x,y+6,17,'white',700);c.restore()}
+function box(c,x,y,w,h,k=blue){c.fillStyle=k+'16';c.fillRect(x,y,w,h);c.lineWidth=3;c.strokeStyle=k;c.strokeRect(x,y,w,h)}
+function bounds(m){return [Math.min(m.x,m.a),Math.min(m.y,m.b),Math.abs(m.x-m.a),Math.abs(m.y-m.b)]}
+function drawMark(c,m,i){let {x,y,a,b,mode}=m,k=mode==='Remove'?red:blue;
+ if(['Move','Measure'].includes(mode)){line(c,x,y,a,b,k,4);let d=Math.atan2(b-y,a-x);for(let f of [-.54,.54])line(c,a,b,a-15*Math.cos(d+f),b-15*Math.sin(d+f),k,4);
+ if(mode==='Measure'){let t=Math.round(Math.hypot(a-x,b-y))+' pt';rect(c,(x+a)/2-36,(y+b)/2-30,72,25,6,blue);text(c,t,(x+a)/2-25,(y+b)/2-12,15,'white',600)}}
+ else{box(c,...bounds(m),k);if(mode==='Remove'){line(c,x,y,a,b,k,3);line(c,x,b,a,y,k,3)}}pin(c,i+1,x,y)}
+function paint(){
+ let c=ctx($('screen'));player(c);
+ if(tab===0||tab===5)pins.forEach((m,i)=>pin(c,i+1,m.x,m.y));
+ if(tab===1){marks.forEach((m,i)=>drawMark(c,m,i));if(drag)drawMark(c,drag,marks.length)}
+ if(tab===2){regions.forEach((r,i)=>{box(c,r.x,r.y,r.w,r.h);pin(c,i+1,r.x,r.y)});if(drag)box(c,...bounds(drag))}
+ if(tab===3){let x=compare*9;c.save();c.beginPath();c.rect(x,0,W-x,H);c.clip();player(c,true);c.restore();line(c,x,0,x,H,'white',5);line(c,x,0,x,H,blue,2);rect(c,x-20,189,40,40,20,blue);text(c,'↔',x-13,217,25,'white');for(let [s,x] of [['Before',12],['After',807]]){rect(c,x,373,80,34,8,'#202632');text(c,s,x+14,396,16,'white',600)}}
+ if(tab===4){box(c,...boxes[refA]);let d=ctx($('ref'));player(d,true,true);box(d,...refBoxes[refB],'#a34985')}
+}
+function point(e,el){let r=el.getBoundingClientRect();return {x:Math.max(0,Math.min(W,Math.round((e.clientX-r.left)*W/r.width))),y:Math.max(0,Math.min(H,Math.round((e.clientY-r.top)*H/r.height)))}}
+function nearest(p,bs){return bs.map(([x,y,w,h],i)=>[Math.hypot(Math.max(x-p.x,0,p.x-x-w),Math.max(y-p.y,0,p.y-y-h)),i]).sort((a,b)=>a[0]-b[0])[0][1]}
+function wire(){
+ let el=$('screen');el.style.cursor=tab===3?'ew-resize':tab===5?'default':'crosshair';el.style.touchAction=tab===5?'auto':'none';
+ el.onpointerdown=e=>{if(tab===5)return;let p=point(e,el);if(tab===4){refA=nearest(p,boxes);panel();paint();return}
+ el.setPointerCapture(e.pointerId);drag={...p,a:p.x,b:p.y,mode};
+ if(tab===0){drag.idx=pins.findIndex(m=>Math.hypot(m.x-p.x,m.y-p.y)<25);if(drag.idx<0){drag.idx=pins.length;drag.new=true;pins.push({...p,t:''})}shared=false;paint()}
+ if(tab===3)slide(p.x/9)};
+ el.onpointermove=e=>{if(!drag)return;let p=point(e,el);drag.a=p.x;drag.b=p.y;if(tab===0)Object.assign(pins[drag.idx],p);if(tab===3)slide(p.x/9);paint()};
+ el.onpointerup=e=>{if(!drag)return;let d=drag;drag=null;if(tab===1||tab===2){let [x,y,w,h]=bounds(d);if(['Move','Measure'].includes(d.mode)&&tab===1?Math.hypot(w,h)>5:w>5&&h>5){if(tab===1)marks.push(d);else regions.push({x,y,w,h,t:''})}else status('Drag a longer line or a larger box.')}
+ if(tab!==3){panel();paint();if(d.new||tab===2)document.querySelector('#panel .row:last-child textarea')?.focus()}};
+ el.onpointercancel=()=>{drag=null;panel();paint()};
+ if(tab===4)$('ref').onclick=e=>{refB=nearest(point(e,$('ref')),refBoxes);panel();paint()}
+}
+function slide(n){compare=Math.round(n);$('slider').value=compare;paint()}
+function describe(m){let [x,y,w,h]=bounds(m),dx=m.a-m.x,dy=m.b-m.y;
+ if(m.mode==='Move')return 'Move the element at ('+m.x+', '+m.y+') '+[dx?Math.abs(dx)+' pt '+(dx<0?'left':'right'):'',dy?Math.abs(dy)+' pt '+(dy<0?'up':'down'):''].filter(Boolean).join(' and ')+'.';
+ if(m.mode==='Measure')return 'Set the distance from ('+m.x+', '+m.y+') to ('+m.a+', '+m.b+') to '+Math.round(Math.hypot(w,h))+' pt.';
+ return ({Resize:'Resize to',Remove:'Remove content inside',Preserve:'Keep unchanged inside'})[m.mode]+' the '+w+' × '+h+' pt box at ('+x+', '+y+').'}
+function promptText(){
+ let lines=tab===1?marks.map(describe):tab===2?regions.map(r=>(r.t||'[Add a note]')+' [box '+[r.x,r.y,r.w,r.h].join(', ')+']'):tab===3?base().filter((_,i)=>!resolved[i]).map(m=>m.t):tab===4?['Match “'+targets[refA]+'” in the current capture to “'+targets[refB]+'” in the reference. '+instruction]:pins.map(m=>(m.t||'[Add a note]')+(coords?' ['+Math.round(m.x/9)+'% across, '+Math.round(m.y/4.2)+'% down]':''));
+ if(!lines.length)return tab===3?'All changes accepted.':'Add a mark to start.';
+ return (tab===3?'Please address these remaining items.':tab===4?'Use the two attached images.':'Apply these changes to the attached capture.')+((tab===1||tab===2)?' Coordinates are in points from the top left of a 900 × 420 capture.':'')+'\n\n'+lines.map((s,i)=>(i+1)+'. '+s).join('\n')+'\n\nKeep unrelated elements unchanged.'
+}
+function packet(){return {method:'snapline.get_feedback',permission:shared?'read only':'preview only',capture:include?'marked-player.png':null,notes:pins.map((m,i)=>({id:i+1,text:m.t,position:[+(m.x/W).toFixed(3),+(m.y/H).toFixed(3)]}))}}
+function status(s){$('status').textContent=s}
+function update(){if($('out'))$('out').textContent=tab===5?JSON.stringify(packet(),null,2):promptText()}
+function fit(el){el.style.height='auto';el.style.height=(el.scrollHeight+2)+'px'}
+window.addEventListener('resize',()=>document.querySelectorAll('.row textarea').forEach(fit));
+function panel(){
+ let p=$('panel'),a=$('actions'),t=$('tools');t.innerHTML='';p.innerHTML='';a.innerHTML='';
+ let list=tab===0?pins:regions;
+ if(tab===0||tab===2){
+ p.innerHTML='<div id="rows">'+list.map((m,i)=>'<div class="row"><button class="pin" data-do="focus'+i+'">'+(i+1)+'</button>'+(tab===2?'<canvas class="zoom" id="crop'+i+'"></canvas>':'')+'<textarea rows="1" aria-label="Note '+(i+1)+'" placeholder="What should change?" data-idx="'+i+'">'+esc(m.t)+'</textarea><small>'+(tab===0?Math.round(m.x/9)+'%, '+Math.round(m.y/4.2)+'%':m.w+' × '+m.h)+'</small><button class="bare" aria-label="Delete note '+(i+1)+'" data-do="delete'+i+'">×</button></div>').join('')+'</div>';
+ if(tab===2){let clean=document.createElement('canvas');clean.width=1800;clean.height=840;player(ctx(clean));regions.forEach((r,i)=>{let el=$('crop'+i);el.width=r.w*2;el.height=r.h*2;el.getContext('2d').drawImage(clean,r.x*2,r.y*2,el.width,el.height,0,0,el.width,el.height)})}
+ p.querySelectorAll('textarea').forEach(el=>{fit(el);el.oninput=()=>{fit(el);list[el.dataset.idx].t=el.value;if(tab===0)shared=false;update()}});
+ if(tab===0)a.innerHTML=check('coords','Include positions',coords);
+ }
+ if(tab===1){t.innerHTML=['Move','Resize','Remove','Measure','Preserve'].map(m=>btn(m,'mode'+m,m===mode?'active':'')).join('')+'<span class="grow"></span>'+btn('Undo','undo');
+ p.innerHTML=marks.map((m,i)=>'<div class="row"><span class="pin" style="text-align:center;line-height:24px">'+(i+1)+'</span><span class="grow">'+describe(m)+'</span>'+btn('×','delete'+i,'bare')+'</div>').join('')||'<p class="sub">Drag on the image to create your first instruction.</p>'}
+ if(tab===3){p.innerHTML='<div class="row">Before<input type="range" min="0" max="100" id="slider" aria-label="Compare revisions" value="'+compare+'">After</div>'+base().map((m,i)=>'<label class="check '+(resolved[i]?'checked':'')+'"><input type="checkbox" data-review="'+i+'" '+(resolved[i]?'checked':'')+'>'+m.t+'</label>').join('');$('slider').oninput=e=>slide(+e.target.value);
+ p.querySelectorAll('[data-review]').forEach(el=>el.onchange=()=>{resolved[el.dataset.review]=el.checked;panel()});a.innerHTML='<b>'+resolved.filter(x=>!x).length+' remaining</b>'}
+ if(tab===4){let sel=(id,v)=>'<select aria-label="'+id+'" id="'+id+'">'+targets.map((k,i)=>'<option value="'+i+'" '+(i===v?'selected':'')+'>'+k+'</option>').join('')+'</select>';p.innerHTML='<div class="pair">'+sel('target',refA)+'<span>←</span>'+sel('source',refB)+'</div><div class="top"><b>What should carry over?</b></div><textarea id="instructions">'+esc(instruction)+'</textarea>';$('target').onchange=e=>{refA=+e.target.value;paint();update()};$('source').onchange=e=>{refB=+e.target.value;paint();update()};$('instructions').oninput=e=>{instruction=e.target.value;update()}}
+ if(tab===5){p.innerHTML='<div class="top"><b>Local coding agent</b><span class="pill">'+(shared?'Simulated access granted':'No access')+'</span></div><p class="sub">'+pins.length+' notes from Copy · One capture only · No history access</p><div class="row">'+check('include','Include marked image',include)+'</div><div id="out" class="output mono"></div>';$('include').onchange=e=>{include=e.target.checked;shared=false;panel()};a.innerHTML=btn('Edit pins','tab0')+'<span class="grow"></span>'+btn('Simulate read','read')+btn(shared?'Revoke access':'Allow this capture','grant','cta');update();return}
+ a.innerHTML+='<span class="grow"></span>'+btn(show?'Hide prompt':'Preview prompt','show')+btn(tab===3?'Copy follow-up':'Copy prompt','copy',tab===0?'':'cta')+(tab===0?btn('Copy for Agent','both','cta'):'');
+ if(tab===0)$('coords').onchange=e=>{coords=e.target.checked;update()};
+ if(show){p.insertAdjacentHTML('beforeend','<div class="output" id="out"></div>');update()}
+ if(tab!==3){a.insertAdjacentHTML('beforeend',btn(tab===4?'Save pair':'Save PNG','png'));if(tab===2&&regions.length)a.insertAdjacentHTML('beforeend',btn('Save close-ups','crops'))}
+}
+function render(){
+ drag=null;status('');$('manual').style.display='none';$('nav').innerHTML=labels.map((s,i)=>btn('<span>0'+(i+1)+'</span>'+s,'tab'+i,i===tab?'active':'')).join('');$('heading').textContent=titles[tab];$('hint').textContent=hints[tab];
+ const canvas='<canvas id="screen" width="1800" height="840" aria-label="Sample music player capture"></canvas>';
+ $('stage').innerHTML=tab===4?'<div class="split"><div><b>Current</b>'+canvas+'</div><div><b>Reference</b><canvas id="ref" width="1800" height="840" aria-label="Reference player"></canvas></div></div>':canvas;
+ panel();paint();wire()
+}
+function save(el,name){let link=document.createElement('a');link.download=name+'.png';link.href=el.toDataURL();link.click()}
+document.addEventListener('click',async e=>{
+ let d=e.target.closest('button')?.dataset.do;if(!d)return;status('');$('manual').style.display='none';
+ if(d.startsWith('tab')){tab=+d.slice(3);show=false;render();return}
+ if(d.startsWith('mode')){mode=d.slice(4);panel();return}
+ if(d.startsWith('focus')){document.querySelector('[data-idx="'+d.slice(5)+'"]').focus();return}
+ if(d.startsWith('delete')){(tab===0?pins:tab===1?marks:regions).splice(+d.slice(6),1);if(tab===0)shared=false}
+ if(d==='undo')marks.pop();
+ if(d==='show')show=!show;
+ if(d==='both'){
+ let s=promptText();try{
+ let png=new Promise((resolve,reject)=>$('screen').toBlob(blob=>blob?resolve(blob):reject(),'image/png'));
+ await navigator.clipboard.write([new ClipboardItem({'text/plain':new Blob([s],{type:'text/plain'}),'image/png':png})]);
+ status('Copied image and prompt. Some apps paste only one format.')}catch{show=true;panel();status('Mixed clipboard access unavailable here. Use Copy prompt and Save PNG separately.')}return}
+ if(d==='copy'){let s=promptText();try{await navigator.clipboard.writeText(s);status(tab===3?'Follow-up copied.':'Text copied. Save the image separately to attach it.')}catch{let m=$('manual');m.style.display='block';m.value=s;m.select();status('Clipboard unavailable here. Copy the selected text manually.')}return}
+ if(d==='png'){save($('screen'),'marked-player');if(tab===4)save($('ref'),'reference-player');return}
+ if(d==='crops'){regions.forEach((_,i)=>save($('crop'+i),'detail-'+(i+1)));return}
+ if(d==='grant'){shared=!shared;status(shared?'Simulated permission granted for this version only.':'Access revoked. Future reads are blocked.')}
+ if(d==='read'){status(shared?'Simulated read succeeded. Received '+pins.length+' notes'+(include?' and one marked image.':'.'):'Read blocked. No capture is shared.');return}
+ panel();paint()
+});
+$('reset').onclick=()=>{show=false;if(tab===0){pins=base();coords=true;shared=false}if(tab===1){mode='Move';marks=[{mode:'Move',x:427,y:104,a:381,b:104}]}if(tab===2)regions=[{x:380,y:140,w:459,h:125,t:'Give the tracks more breathing room. Keep the durations right-aligned.'}];if(tab===3){resolved=[false,false];compare=50}if(tab===4){refA=refB=0;instruction='Use the reference typography and spacing. Keep our album title and artwork.'}if(tab===5){shared=false;include=true}render()};
+render()
+</script></body></html>

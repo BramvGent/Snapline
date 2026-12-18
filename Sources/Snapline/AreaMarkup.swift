@@ -28,16 +28,23 @@ import AppKit
    var result = mark
    result.start = convert(mark.start); result.end = convert(mark.end)
    result.points = mark.points.map(convert)
+   result.calloutCenter = mark.calloutCenter.map(convert)
    return result
   }
  }
 }
 
 extension Studio {
- func resizeMarkupArea(_ box: CGRect) {
+ // Interleave crop changes with mark edits by undo depth. Only rectangles
+ // survive between gestures. Never retain another copy of a frozen display.
+ func resizeMarkupArea(_ box: CGRect, recording: Bool = true) {
   guard var area = markupArea, area.rect != box, area.bounds.contains(box), box.width >= 2, box.height >= 2,
         let i = shots.firstIndex(where:{ $0.id == selected }), let image = area.image(in:box) else { return }
   finishNote()
+  if recording {
+   cropUndo.append((undoStates.count,area.rect))
+   cropRedo.removeAll()
+  }
   let updated = area.project(marks,into:box)
   undoStates = undoStates.map { area.project($0,into:box) }
   redoMarks = redoMarks.map { area.project($0,into:box) }
@@ -46,7 +53,6 @@ extension Studio {
   lastStyleEdit = nil; marks = updated
   invalidateCropPreview(shots[i].id)
   historyChanged(shots[i])
-  if markupAutoCopy { copy(successMessage:"Resized capture copied") }
  }
 }
 
@@ -122,7 +128,14 @@ extension Studio {
     } else if hover == index { hover = nil; NSCursor.arrow.set() }
    }
    .gesture(DragGesture(minimumDistance:1,coordinateSpace:.global).onChanged { event in
-    if draft == nil { s.finishNote(); marked = s.output() }
+    if draft == nil {
+     s.finishNote()
+     // The frozen display already contains the unmarked crop. Only composite
+     // an overlay when there is actual ink or a privacy effect to preserve.
+     if !s.marks.isEmpty, let image = s.image {
+      marked = s.render(image,marks:s.canvasMarks,cache:s.resources(image))
+     }
+    }
     draft = adjusted(x:x,y:y,zoom:zoom,delta:event.translation)
    }.onEnded { event in
     s.resizeMarkupArea(adjusted(x:x,y:y,zoom:zoom,delta:event.translation))
